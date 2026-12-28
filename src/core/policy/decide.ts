@@ -3,7 +3,7 @@
 // calls only, D-M7-RR-1), Read and shell dump. No hints (D-M7-RR-2). ADR-0008, DECISIONS-r8 (Read deny), DECISIONS-r9 E1-E5. DEVIATIONS D-M3-E4-1..10. No regex, nothing cut.
 // Never returns "replace" (PostToolUse only). Subagent case B/C is applied by hooks/dispatch.ts (D-M3-E4-1).
 // D-CI-PERF-3: node:fs through getBuiltinModule; a static ESM import of node:fs also loads fs/promises, readline and streams.
-const { statSync } = process.getBuiltinModule("node:fs") as typeof import("node:fs");
+const { lstatSync, readFileSync, statSync } = process.getBuiltinModule("node:fs") as typeof import("node:fs");
 import { resolve } from "node:path";
 import {
   BUILD_COMMANDS, CURL_COMMANDS, CURL_DUMP_HEADER_FLAG, CURL_SILENT_FLAGS, CURL_VERBOSE_FLAGS,
@@ -25,6 +25,10 @@ import { READ_DENY_MESSAGE, READ_DENY_PATH_RANGE_MESSAGE, READ_DENY_RANGE_MESSAG
 import { isOwnFile } from "./own-file.ts";
 import { isInsideAny } from "../project/contain.ts";
 import { isMediaRead } from "./read-media.ts";
+import { isHookOnlyProfile } from "../tools/profile.ts";
+import { getPolicyMode, isLargeSourceEnabled } from "./observe.ts";
+import { isSourcePath, LARGE_SOURCE_INSPECT_CAP, LARGE_SOURCE_MAX_BYTES, SOURCE_WINDOW_MAX_BYTES } from "./output-decision.ts";
+import { selectSourceWindow } from "./source-window.ts";
 
 // Canonical tool names (impl/01 §2) and input field values; names, not tunable values.
 const BASH = "Bash";
@@ -66,7 +70,7 @@ const has = (list: readonly string[], v: string): boolean => list.includes(v);
 export type DenyRoot = string | Pick<ProjectContext, "worktree" | "containmentRoot">;
 
 /** `root`: the project of this call (D-R48-DENY-ROUTE-1); defaults to ev.cwd. */
-export function decide(ev: CanonicalHookEvent, row: AdapterRow, userDeny: string[] | null, root: DenyRoot = ev.cwd, userAsk: string[] = []): Decision {
+export function decide(ev: CanonicalHookEvent, row: AdapterRow, userDeny: string[] | null, root: DenyRoot = ev.cwd, userAsk: string[] = [], hintText = "", env: NodeJS.ProcessEnv = process.env): Decision {
   const tool = ev.tool;
   if (tool === undefined) return ALLOW; // a PreToolUse with no tool is a dispatch bug (§6.1 input)
   const canonical = tool.canonicalName;
@@ -90,7 +94,7 @@ export function decide(ev: CanonicalHookEvent, row: AdapterRow, userDeny: string
 
   if (canonical === WEBFETCH) return webFetch(input, row); // step 4
   if (canonical === BASH) return bash(ev, row, input, rules, root); // steps 5, 6a
-  if (canonical === READ) return read(ev, row, input, root); // step 6
+  if (canonical === READ) return read(ev, row, input, root, hintText, env); // step 6
   // Steps 5d, 7, 8 (Bash/PowerShell/Read/Grep/other-MCP hints) are retired: D-M7-RR-2, DECISIONS-r10 (2).
   return ALLOW; // step 9
 }
@@ -336,14 +340,57 @@ function fileSize(abs: string): number {
   }
 }
 
+/** Phase 4 Tier 2: best-effort targeted range suggestion for denied large source files (> 64 KiB).
+ *  ONLY inspects ordinary files (not symlinks) strictly inside `worktree` and <= LARGE_SOURCE_INSPECT_CAP. */
+function targetedRangeHint(abs: string, size: number, root: DenyRoot, hintText: string): string {
+  const worktree = typeof root === "string" ? root : root.worktree;
+  if (!isInsideAny([worktree], abs)) return "";
+  if (!isSourcePath(abs) || size > LARGE_SOURCE_INSPECT_CAP || hintText.trim() === "") return "";
+  try {
+    const lst = lstatSync(abs);
+    if (!lst.isFile() || lst.isSymbolicLink() || lst.size > LARGE_SOURCE_INSPECT_CAP) return "";
+    const raw = readFileSync(abs, "utf8");
+    const win = selectSourceWindow(raw, { hintText, filePath: abs, budgetBytes: SOURCE_WINDOW_MAX_BYTES });
+    if (win.fallback || win.matchedSymbols.length === 0 || win.startLine <= 0) return "";
+    const limit = Math.max(1, win.endLine - win.startLine + 1);
+    return ` Suggested range (${win.matchedSymbols.slice(0, 3).join(", ")}): Read({file_path:${JSON.stringify(abs)}, offset:${win.startLine}, limit:${limit}})`;
+  } catch {
+    return "";
+  }
+}
+
 /** D-R48-OWN-FILE-1 (#1326): the agent's own skill and rule files pass whole. D-R48-DENY-ROUTE-1 (#1326): the deny names
  *  ctx_execute(file=) only for a path ctx_execute can open (inside `root`); any other path gets the ranged-read route. */
-function bigDeny(ev: CanonicalHookEvent, row: AdapterRow, cwd: string, p: string, size: number, root: DenyRoot): Decision | null {
+function bigDeny(ev: CanonicalHookEvent, row: AdapterRow, cwd: string, p: string, size: number, root: DenyRoot, hintText = "", isReadCall = false, env: NodeJS.ProcessEnv = process.env): Decision | null {
   const abs = resolve(cwd, p);
   if (size <= OUTPUT_CAP || isOwnFile(ev.agent, cwd, p)) return null;
-  if (executeCanOpen(root, abs)) return deny(READ_DENY_MESSAGE(abs, size, row.toolNamePrefix));
+  const mode = getPolicyMode(env);
+  const hookOnly = isHookOnlyProfile(env);
+  const hasCtxTools = ev.ctxTools !== false && !hookOnly;
+  const inWorktree = isInsideAny([typeof root === "string" ? root : root.worktree], abs);
+  // Phase 4 Tier 1: allow 16 KiB < source <= 64 KiB unranged Read through PreToolUse on Claude Code
+  // so PostToolUse indexes it whole and returns one targeted contiguous window with real line numbers.
+  // In hook-only mode, Claude Code still has reliable native Read(offset, limit)/Grep recovery.
+  if (
+    isReadCall &&
+    ev.agent === "claude-code" &&
+    isLargeSourceEnabled(mode) &&
+    hasReplace(row) &&
+    (hasCtxTools || hookOnly) &&
+    !isScriptCall(ev) &&
+    !isSubagentCall(ev) &&
+    isSourcePath(abs) &&
+    size <= LARGE_SOURCE_MAX_BYTES &&
+    inWorktree
+  ) {
+    return null;
+  }
+  const rangeTip = isReadCall && ev.agent === "claude-code" && isLargeSourceEnabled(mode) && inWorktree
+    ? targetedRangeHint(abs, size, root, hintText)
+    : "";
+  if (hasCtxTools && executeCanOpen(root, abs)) return deny(READ_DENY_MESSAGE(abs, size, row.toolNamePrefix) + rangeTip);
   // #1620 D-1620-OMP-RANGE-HINT-1: OMP's read has no offset or limit; the range goes in the path.
-  return deny(ev.agent === PATH_RANGE_AGENT ? READ_DENY_PATH_RANGE_MESSAGE(abs, size) : READ_DENY_RANGE_MESSAGE(abs, size));
+  return deny((ev.agent === PATH_RANGE_AGENT ? READ_DENY_PATH_RANGE_MESSAGE(abs, size) : READ_DENY_RANGE_MESSAGE(abs, size)) + rangeTip);
 }
 
 /** True when ctx_execute(file=abs) passes its containment check. A failed git lookup counts as outside: the ranged
@@ -358,7 +405,7 @@ function executeCanOpen(root: DenyRoot, abs: string): boolean {
   }
 }
 
-function read(ev: CanonicalHookEvent, row: AdapterRow, input: Record<string, unknown>, root: DenyRoot): Decision {
+function read(ev: CanonicalHookEvent, row: AdapterRow, input: Record<string, unknown>, root: DenyRoot, hintText = "", env: NodeJS.ProcessEnv = process.env): Decision {
   // D-1471-SCRIPT-CALL-2 (#1418, #1471): a Code Mode script's Read returns to the script, so its size costs no model context.
   if (!present(input.offset) && !present(input.limit) && !isScriptCall(ev)) {
     for (const p of readPaths(input)) {
@@ -366,7 +413,7 @@ function read(ev: CanonicalHookEvent, row: AdapterRow, input: Record<string, unk
       const size = fileSize(abs);
       // D-R47-READ-MEDIA-1 (#1321, #1324): an image or PDF the host shows as a block costs no text bytes.
       if (size > OUTPUT_CAP && !isMediaRead(ev.agent, abs)) {
-        const d = bigDeny(ev, row, ev.cwd, p, size, root);
+        const d = bigDeny(ev, row, ev.cwd, p, size, root, hintText, true, env);
         if (d !== null) return d;
       }
     }

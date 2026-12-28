@@ -72,12 +72,12 @@ function editConfirmation(r: Record<string, unknown>): string | null {
 // Read text {type:"text", file:{filePath, content, numLines, startLine, totalLines}}, Grep content {mode:"content",
 // content, ...}, Grep files and Glob {filenames: string[], numFiles, ...}, WebFetch {result, url, code, ...}.
 // The replace keeps every other field and swaps only the text field, so the object still parses.
-type Slot = { text: string; put: (resp: Record<string, unknown>, output: string) => Record<string, unknown> };
+type Slot = { text: string; put: (resp: Record<string, unknown>, output: string, preferredStart?: number) => Record<string, unknown> };
 
 function textSlot(r: Record<string, unknown>): Slot | null {
   const file = r.file;
   if (r.type === "text" && typeof file === "object" && file !== null && typeof (file as { content?: unknown }).content === "string") {
-    return { text: (file as { content: string }).content, put: (o, output) => ({ ...o, file: readFile(o.file as Record<string, unknown>, output) }) };
+    return { text: (file as { content: string }).content, put: (o, output, preferredStart?: number) => ({ ...o, file: readFile(o.file as Record<string, unknown>, output, preferredStart) }) };
   }
   if (isGrepContent(r)) return { text: r.content as string, put: (o, output) => ({ ...o, content: output }) };
   if (Array.isArray(r.filenames) && r.filenames.every((f) => typeof f === "string")) {
@@ -91,11 +91,23 @@ function textSlot(r: Record<string, unknown>): Slot | null {
 // keeps the first run of output lines that are real file lines, at their own numbers, then the handle line. A later chunk
 // after a gap stays in the store (the handle searches it). No real file line kept: the lines start past the lines read,
 // so no number names a file line it does not show.
-function readFile(file: Record<string, unknown>, output: string): Record<string, unknown> {
+function readFile(file: Record<string, unknown>, output: string, preferredStart?: number): Record<string, unknown> {
   const start = typeof file.startLine === "number" ? file.startLine : 1;
   const lines = String(file.content).split("\n");
   const read = typeof file.numLines === "number" ? file.numLines : lines.length;
   const out = output.split("\n");
+  // Phase 4: when the policy provides an exact 1-based startLine, verify it directly against file.content first.
+  // This avoids firstRun() picking an earlier duplicate line (e.g. blank/return/pass).
+  if (typeof preferredStart === "number" && preferredStart >= start) {
+    const at = preferredStart - start;
+    if (at >= 0 && at < lines.length && out.length > 0 && lines[at] === out[0]) {
+      let n = 1;
+      while (n < out.length && at + n < lines.length && lines[at + n] === out[n]) n++;
+      const kept = out.slice(0, n);
+      if (n < out.length) kept.push(out[out.length - 1]); // keep the final handle line
+      return { ...file, content: kept.join("\n"), startLine: preferredStart, numLines: kept.length };
+    }
+  }
   const run = firstRun(lines, out);
   if (run === null) return { ...file, content: output, startLine: start + read, numLines: out.length };
   const kept = out.slice(0, run.length);
@@ -203,14 +215,14 @@ export function decodeClaudeShape(raw: unknown, agent: AgentId, ownPrefix: strin
 // D-R33-CC-SHELL-1 (claude-code-1): the shell replace is the host's own object with stdout and stderr swapped, so
 // interrupted, returnCodeInterpretation and the rest reach the model as the host made them. The persisted-output fields go:
 // the replace stands for the whole output, and its pointer names the file (D-CC-POINTER-6, PERSISTED_FILE_LINE).
-function replaceShape(ev: CanonicalHookEvent, output: string): unknown {
+function replaceShape(ev: CanonicalHookEvent, output: string, preferredStart?: number): unknown {
   const shape = ev.result?.shape;
   if (ev.tool?.canonicalName === "Bash") {
     const { persistedOutputPath: _p, persistedOutputSize: _s, ...host } = shape ?? {};
     return { interrupted: false, ...host, stdout: output, stderr: "" };
   }
   const slot = shape === undefined ? null : textSlot(shape);
-  if (shape !== undefined && slot !== null) return slot.put(shape, output); // D-CC-SHAPE-1: the tool's own object
+  if (shape !== undefined && slot !== null) return slot.put(shape, output, preferredStart); // D-CC-SHAPE-1: the tool's own object
   if (ev.result?.blocks === true) return [{ type: "text", text: output }]; // D-M2-MCP-1: the MCP result shape
   return output;
 }
@@ -230,7 +242,7 @@ export function encodeClaudeShape(ev: CanonicalHookEvent, d: Decision, hasReplac
     case "ask": // D-1465-CC-ASK-1: Claude Code shows its own ask prompt
       return out({ permissionDecision: "ask", permissionDecisionReason: d.reason });
     case "replace":
-      return hasReplace && ev.event === "PostToolUse" ? out({ updatedToolOutput: replaceShape(ev, d.output) }) : { stdout: "", exitCode: 0 };
+      return hasReplace && ev.event === "PostToolUse" ? out({ updatedToolOutput: replaceShape(ev, d.output, d.startLine) }) : { stdout: "", exitCode: 0 };
   }
 }
 

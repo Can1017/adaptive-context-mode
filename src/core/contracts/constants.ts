@@ -1341,3 +1341,32 @@ export const ISSUE_FORM_URL = `https://github.com/${ISSUE_REPO_SLUG}/issues/new?
 export const DOCTOR_GIT_VERSION_TIMEOUT_MS = 5000; // git --version for the report file only
 export const DOCTOR_LOG_TAIL_BYTES = 262144; // hook-errors.log tail read for the last DOCTOR_HOOK_LOG_LINES lines
 
+
+// Adaptive. Budgets are UTF-8 byte counts. The historical experiment keeps
+// its own log thresholds, separate from the ordinary source-window path.
+export const SOURCE_PASSTHROUGH_BYTES = 6144;    // <= 6 KiB source Read passes whole (avoids trivial stub overhead)
+export const SOURCE_WINDOW_MIN_BYTES = 2048;     // Minimum useful contiguous window (~50-70 lines)
+export const SOURCE_WINDOW_MAX_BYTES = 6144;     // Standard max contiguous source window
+export const SOURCE_WINDOW_HARD_MAX_BYTES = 8192;// Allow slight expansion to finish an enclosing function/class cleanly
+export const SOURCE_BUDGET_RATIO = 0.35;         // Target ~35% of original file size within [MIN, MAX]
+export const SOURCE_PASSTHROUGH_RATIO = 0.8;     // If budget covers >= 80% of file (and <= 10 KiB), pass whole
+export const SOURCE_RATIO_PASS_CAP = 10240;      // Upper cap for ratio-based passthrough
+export const LARGE_SOURCE_MAX_BYTES = 65536;     // Tier 1: 16 KiB < size <= 64 KiB allowed through PreToolUse to PostToolUse window
+export const LARGE_SOURCE_INSPECT_CAP = 262144;  // Tier 2: max file size inspected when computing targeted range guidance (larger files skipped)
+export const TEST_LOG_MIN_BYTES = 2048;
+export const TEST_LOG_MAX_BYTES = 4096;
+
+export const ADAPTIVE_LOG = Object.freeze({
+  minChars: 40, scanLines: 400, minRecords: 5, minFraction: 0.35, budgetFraction: 0.25,
+  detailChars: 260, detailLines: 8, entryChars: 240, noteBytes: 48, footerBytes: 64, minBytes: 128,
+});
+export const SOURCE_HINTS = Object.freeze({
+  minSymbol: 3, minNumeric: 5, minWord: 4, maxExact: 40, maxWords: 60, tabWidth: 4,
+  minHeadBytes: 64, minHeadLines: 8, headFraction: 0.7, minBudget: 256,
+  exactWeight: 4, definitionBoost: 1.8, queryTerms: 12, maxBlocks: 250, blockWeight: 2.5,
+  radius: 12, anchorWeight: 0.5, minCluster: 3, lookback: 120, lookahead: 220,
+  precision: 3, headerDistance: 35, directionBias: 1.4, maxMatches: 8,
+});
+
+export const ADAPTIVE_UPDATE_HELP = "Adaptive Context Mode is a local build. Update the Adaptive source checkout, run npm ci and npm run build there, then restart Claude Code with --plugin-dir pointing to dist/claude-code. No settings changed.";
+export const ADAPTIVE_REMOVE_HELP = "To stop loading Adaptive Context Mode, remove its --plugin-dir argument and restart Claude Code. No settings or data deleted.";

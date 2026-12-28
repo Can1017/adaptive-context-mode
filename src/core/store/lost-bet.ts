@@ -4,7 +4,7 @@ import { BET_META_PREFIX, LOSTBET_META_PREFIX, MCP_SERVER_TOOL_PREFIX, SUBAGENT_
 import type { DbHandle } from "../contracts/types.ts";
 import { metaGet, metaSet, withWrite } from "./db.ts";
 
-export type LostBetReason = "ranged-read" | "ordered-read";
+export type LostBetReason = "ranged-read" | "ordered-read" | "cross-tool-read";
 
 function lostKey(sessionId: string, key: string): string {
   return LOSTBET_META_PREFIX + sessionId + ":" + key;
@@ -27,6 +27,21 @@ export function markLostBet(db: DbHandle, sessionId: string, key: string, reason
 /** Case b: a full Read of this file was replaced in this session (one indexed lookup). */
 export function hasBet(db: DbHandle, sessionId: string, key: string): boolean {
   return sessionId !== "" && metaGet(db, BET_META_PREFIX + sessionId + ":" + key) !== null;
+}
+
+/** Phase 4: returns the created_ts (epoch ms) of the placed Read bet source, or null when unknown. */
+export function betTimestamp(db: DbHandle, sessionId: string, key: string): number | null {
+  if (sessionId === "" || key === "") return null;
+  const handle = metaGet(db, BET_META_PREFIX + sessionId + ":" + key);
+  if (handle === null || !handle.startsWith("s")) return null;
+  const id = parseInt(handle.slice(1), 36);
+  if (!Number.isSafeInteger(id) || id <= 0) return null;
+  try {
+    const row = db.raw.prepare("SELECT created_ts FROM sources WHERE id = ?").get(id) as { created_ts: number } | undefined;
+    return row ? Number(row.created_ts) : null;
+  } catch {
+    return null;
+  }
 }
 
 export function noteBet(db: DbHandle, sessionId: string, key: string, source: string): void {

@@ -23,6 +23,9 @@ import { runProcess, type RunResult } from "../sandbox/spawn.ts";
 import { nodeLaunch } from "../sandbox/host-node.ts";
 import { closeDb, openDb } from "../store/db.ts";
 import { indexText } from "../index/text.ts";
+import { getPolicyMode, isTestLogEnabled, recordDecisionTrace } from "../policy/observe.ts";
+import { computeTestLogBudget, isTestCommand, looksLikeTestLog } from "../policy/output-decision.ts";
+import { extractTestLogEvidence } from "../policy/test-log.ts";
 import { unknownField } from "./search.ts";
 
 export type { ExecuteInput } from "../contracts/types.ts";
@@ -46,6 +49,10 @@ const SCRIPT_EXT: Readonly<Record<string, string>> = Object.freeze({
   javascript: ".js", typescript: ".ts", python: ".py", powershell: ".ps1",
 });
 const SCRIPT_NAME = "code";
+// Avoid shadowing Python stdlib `code` (e.g., pytest -> pdb -> import code) when running temp scripts.
+const SCRIPT_NAME_BY_LANG: Readonly<Record<string, string>> = Object.freeze({
+  python: "_ctx_exec_script",
+});
 const TMP_PREFIX = "ctx-exec-";
 // TECH-SPEC GP4: PowerShell scripts carry a UTF-8 BOM plus a console-encoding prelude (D-M2-T10-3).
 const PS_BOM = "﻿";
@@ -160,20 +167,47 @@ async function finish(input: ExecuteInput, ctx: ToolContext, r: RunResult, exitC
   // Steps 15-17: index the full output, then select whole chunks within what is left of the cap.
   // D-EXEC-PREVIEW-1: output that does not fit OUTPUT_CAP gets a preview of EXEC_PREVIEW_BYTES; a small
   // output with an intent keeps the whole OUTPUT_CAP budget.
+  const t0 = performance.now();
+  const mode = getPolicyMode();
   const label = sourceLabel(input.code);
   const budget = (fits ? OUTPUT_CAP : EXEC_PREVIEW_BYTES) - Buffer.byteLength(head, "utf8") - 2 - moreReserve(intent, label);
   const db = await openDb(ctx.project, { inCall: true }); // D-1457-INPROC-DEFER-4
   let picked: { text: string; more: string | null };
+  let strategy: "test-log" | "default" = "default";
+  let reason = "ctx-execute-preview";
   try {
     const { sourceId } = indexText(db, ctx.project, ctx.sessionId, label, combined, "text");
-    // D-1575-INTENT-ANY-1 (#1575): an intent that no chunk holds whole ranks by any of its words, and its best match comes
-    // back whole: a full chunk (MAX_CHUNK_BYTES) is larger than what the preview leaves after the head and `more:` lines.
-    picked = selectChunks(db, sourceId, intent, budget, intent === "" ? {} : { anyWord: true, topBudget: fits ? budget : EXEC_PREVIEW_BYTES });
+    // Phase 4: for oversized replaceable test logs in ctx_execute, preserve structured failure evidence
+    // (counts, failed IDs, exception/assertion diffs, file:line) while keeping full output in SQLite.
+    if (!fits && isTestLogEnabled(mode) && (isTestCommand(TOOL, input as unknown as Record<string, unknown>) || looksLikeTestLog(combined))) {
+      const logBudget = Math.min(computeTestLogBudget(fullBytes), Math.max(256, EXEC_PREVIEW_BYTES - Buffer.byteLength(head, "utf8") - 2 - moreReserve(intent, label)));
+      const extracted = extractTestLogEvidence(combined, logBudget);
+      if (extracted !== null) {
+        picked = { text: extracted.text, more: moreLine(intent, label) };
+        strategy = "test-log";
+        reason = `exec-test-log-${extracted.kind}`;
+      } else {
+        picked = selectChunks(db, sourceId, intent, budget, intent === "" ? {} : { anyWord: true, topBudget: fits ? budget : EXEC_PREVIEW_BYTES });
+      }
+    } else {
+      // D-1575-INTENT-ANY-1 (#1575): an intent that no chunk holds whole ranks by any of its words, and its best match comes
+      // back whole: a full chunk (MAX_CHUNK_BYTES) is larger than what the preview leaves after the head and `more:` lines.
+      picked = selectChunks(db, sourceId, intent, budget, intent === "" ? {} : { anyWord: true, topBudget: fits ? budget : EXEC_PREVIEW_BYTES });
+    }
   } finally {
     closeDb(db);
   }
   const text = head + "\n" + picked.text + (picked.more === null ? "" : "\n" + picked.more);
-  return { text: capBytes(text, OUTPUT_CAP).text, isError, sandboxBytes: fullBytes, journal };
+  const capped = capBytes(text, OUTPUT_CAP).text;
+  recordDecisionTrace({
+    ts: Date.now(), mode, stage: "exec", tool: TOOL,
+    outputType: strategy === "test-log" ? "test-log" : "text",
+    rawBytes: fullBytes, strategy, reason, budgetBytes: budget,
+    returnedBytes: Buffer.byteLength(capped, "utf8"),
+    selectedRange: null, fallback: strategy !== "test-log",
+    durationMs: Number((performance.now() - t0).toFixed(3)),
+  });
+  return { text: capped, isError, sandboxBytes: fullBytes, journal };
 }
 
 async function handler(raw: ExecuteInput, ctx: ToolContext): Promise<ToolReply> {
@@ -211,7 +245,8 @@ async function handler(raw: ExecuteInput, ctx: ToolContext): Promise<ToolReply> 
       argv = [runtime, "-c", input.language === "shell" ? rewriteWindowsBuildTools(input.code, process.platform) : input.code];
     } else {
       tmpDir = mkdtempSync(join(tmpdir(), TMP_PREFIX));
-      const file = join(tmpDir, SCRIPT_NAME + (SCRIPT_EXT[input.language] ?? ""));
+      const baseName = SCRIPT_NAME_BY_LANG[input.language] ?? SCRIPT_NAME;
+      const file = join(tmpDir, baseName + (SCRIPT_EXT[input.language] ?? ""));
       writeFileSync(file, scriptText(input.language, input.code), "utf8");
       argv = scriptArgv(input.language, runtime, file);
     }

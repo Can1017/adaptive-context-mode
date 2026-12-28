@@ -1,6 +1,7 @@
 // ADR-0009 §4-§5, impl/06 §3, impl/00 §4 renderState(rows, turn) (DEVIATIONS D-M4-arch-2), DECISIONS-r6 D1,
 // DECISIONS-r9 M8/M10-M13/M25. Pure: same rows -> same bytes; result <= STATE_BUDGET UTF-8 bytes.
-// No line is ever cut: a line over POINTER_MIN becomes a ctx_resume(seq) pointer line.
+// MCP users get a pointer for oversized lines. Hook-only has no journal tools,
+// so it shows a whole request or asks for the original when it cannot fit.
 import { POINTER_MIN, RATIO_SECTION_DECAY, STATE_BUDGET, STATE_CLOSE_TAG } from "../contracts/constants.ts";
 import type { CandidateSection, StateRow } from "../contracts/types.ts";
 import { buildCandidates, type SectionCandidate } from "./candidates.ts";
@@ -23,11 +24,17 @@ function bytesOf(s: string): number {
 
 /** ADR-0009 §4, DECISIONS-r9 M10. */
 // D-HL-NAMES-1: `prefix` is the host's toolNamePrefix; tool names in the block are the names the host calls.
-function lineOf(c: SectionCandidate, prefix: string): string {
+function lineOf(c: SectionCandidate, prefix: string | null, limit?: number): string {
+  if (prefix === null) {
+    if (limit === undefined || c.bytes <= limit) return c.text;
+    // A partial request can omit a constraint, such as "do not deploy".
+    return "Latest request exceeds the state budget. Check the host summary or ask the user for the full request before acting.";
+  }
   return c.bytes > POINTER_MIN ? "#" + c.seq + " (" + c.bytes + " B) " + prefix + "ctx_resume(seq:" + c.seq + ")" : c.text;
 }
 
-function moreLine(queries: readonly string[], prefix: string): string {
+function moreLine(queries: readonly string[], prefix: string | null): string {
+  if (prefix === null) return "Use Read(offset, limit) or Grep for project files.";
   return "more: " + prefix + "ctx_search(queries:" + JSON.stringify(queries) + ', scope:"session")';
 }
 
@@ -35,7 +42,7 @@ function moreLine(queries: readonly string[], prefix: string): string {
  * The session is the one of the newest row (highest seq); rows of any other session are ignored
  * (GP6 "no foreign session rows"). Callers pass readStateRows or readSessionEvents rows, so this is one session (D-M4-S1-1).
  */
-export function renderState(rows: readonly StateRow[], turn: number, extras?: StateExtras, prefix = ""): string {
+export function renderState(rows: readonly StateRow[], turn: number, extras?: StateExtras, prefix: string | null = ""): string {
   let newest: StateRow | undefined;
   for (const r of rows) if (newest === undefined || r.seq > newest.seq) newest = r;
   const sessionId = newest === undefined ? "" : newest.session_id;
@@ -47,7 +54,7 @@ export function renderState(rows: readonly StateRow[], turn: number, extras?: St
   const emptyMoreBytes = bytesOf(moreLine([], prefix));
   const budget = STATE_BUDGET - (bytesOf(openTag) + 1 + emptyMoreBytes + 1 + bytesOf(STATE_CLOSE_TAG));
   let used = 0;
-  const pinnedLine = set.lastRequest === null ? null : lineOf(set.lastRequest, prefix);
+  const pinnedLine = set.lastRequest === null ? null : lineOf(set.lastRequest, prefix, budget - 1);
   if (pinnedLine !== null) used += bytesOf(pinnedLine) + 1; // always taken first
 
   // steps 3-5: budgeted lazy greedy (ADR-0009 §4, DECISIONS-r6 D1). Each pick takes the best current
@@ -109,6 +116,7 @@ export function renderState(rows: readonly StateRow[], turn: number, extras?: St
   const queries: string[] = [];
   const seen = new Set<string>();
   for (const c of skipped.sort((a, b) => a.seq - b.seq)) {
+    if (prefix === null) break;
     if (c.query === null || seen.has(c.query)) continue;
     if (bytesOf(moreLine([...queries, c.query], prefix)) - emptyMoreBytes > budget - used) break;
     queries.push(c.query);

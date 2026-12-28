@@ -31,6 +31,7 @@ import { buildAfterReply, markRetention, settled } from "../core/store/deferred.
 import { removeOwnerPid, writeOwnerPid } from "../core/store/owners.ts";
 import { z } from "zod/v4";
 import { TOOLS, checkCall, type RegisteredTool } from "../core/tools/registry.ts";
+import { instructionsForProfile, resolveToolProfile, selectToolsForProfile } from "../core/tools/profile.ts";
 import { INSTRUCTIONS } from "../prompt/_generated.ts";
 import { isEntry } from "./is-entry.ts";
 
@@ -329,8 +330,12 @@ function errorReply(err: unknown): ToolReply {
 export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promise<void> {
   const serverId = randomUUID(); // 00 Assumption A8: process-local, generated once
   const degraded = await isDegraded();
+  const profile = resolveToolProfile(env);
+  const serverInstructions = instructionsForProfile(INSTRUCTIONS, profile);
   // §5 step 3: degraded mode serves ctx_doctor only (PRD §13).
-  const tools = degraded ? TOOLS.filter((t) => t.name === "ctx_doctor") : TOOLS;
+  const tools = degraded && profile !== "hook-only"
+    ? TOOLS.filter((t) => t.name === "ctx_doctor")
+    : selectToolsForProfile(TOOLS, profile);
 
   // The server's own DB handles, one per project it has written to, opened on the first call for
   // that project (§5 step 6, 00 §5.1 step 5) and closed at shutdown (§5 step 9a). These hold
@@ -531,14 +536,17 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
     const server = new McpServer(
       { name: SERVER_KEY, version: serverVersion() }, // #1642 D-1642-SERVER-VERSION-1
       {
-        instructions: INSTRUCTIONS,
-        capabilities: { experimental: { [CODEX_SANDBOX_STATE_META]: {} } },
+        instructions: serverInstructions,
+        capabilities: { experimental: { [CODEX_SANDBOX_STATE_META]: {} }, ...(tools.length === 0 ? { tools: {} } : {}) },
         cacheHints: {
           "tools/list": { ttlMs: TOOLS_TTL_MS, cacheScope: "public" },
           "server/discover": { ttlMs: TOOLS_TTL_MS, cacheScope: "public" },
         },
       },
     );
+    // Claude Code can still spawn the MCP server from an unmodified manifest.
+    // An empty profile should answer discovery without registering callable tools.
+    if (tools.length === 0) server.server.setRequestHandler("tools/list", () => ({ tools: [] }));
     for (const tool of tools) {
       server.registerTool(
         tool.name,

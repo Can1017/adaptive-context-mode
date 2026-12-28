@@ -15,6 +15,7 @@ import {
 } from "../contracts/constants.ts";
 import type { AdapterRow, HookOutput } from "../contracts/types.ts";
 import { getAdapter } from "../../adapters/table.ts";
+import { filterRedirectForProfile, resolveToolProfile } from "../tools/profile.ts";
 import { isMediaRead } from "../policy/read-media.ts";
 import { isOwnFile } from "../policy/own-file.ts";
 
@@ -184,7 +185,7 @@ export function allowOutput(agent: AgentId): HookOutput {
  * The host-shaped answer to a hook that failed. `raw` is the parsed stdin (any shape). Never throws.
  * A PreToolUse call that could flood the context is denied; everything else is this host's allow shape.
  */
-export function failureOutput(agent: AgentId, raw: unknown, err: unknown, cwdFallback = ""): HookOutput {
+export function failureOutput(agent: AgentId, raw: unknown, err: unknown, cwdFallback = "", env: NodeJS.ProcessEnv = process.env): HookOutput {
   const row = getAdapter(agent);
   try {
     if (!isRec(raw)) return allowOutput(agent);
@@ -195,8 +196,21 @@ export function failureOutput(agent: AgentId, raw: unknown, err: unknown, cwdFal
     if (kind === null) return allowOutput(agent);
     const cwd = firstString(raw, HOOK_FAIL_CWD_KEYS) || cwdFallback;
     if (kind === "read" && !bigRead(agent, inputOf(raw), cwd)) return allowOutput(agent);
-    const redirect = kind === "read" ? (agent === PATH_RANGE_AGENT ? HOOK_FAIL_REDIRECT.readPath : HOOK_FAIL_REDIRECT.read) : HOOK_FAIL_REDIRECT[kind];
-    const reason = prefixToolNames(redirect, row.toolNamePrefix) + "\n" + HOOK_FAIL_LINE(errorLabel(err), row.toolNamePrefix);
+    const profile = resolveToolProfile(env);
+    if (profile === "hook-only") {
+      // Never mention ctx_* tools when running in zero-MCP hook-only mode.
+      if (kind !== "read") return allowOutput(agent);
+      const nativeRedirect = agent === PATH_RANGE_AGENT
+        ? 'Read it in parts with a line range in path (e.g. {"path":"FILE:1-200"}). '
+        : "Read it in parts with offset and limit, or use Grep. ";
+      const reason = nativeRedirect + `(${HOOK_FAIL_LINE(errorLabel(err), "").split(". Fix:")[0]}.)`;
+      return row.encode({ event: "PreToolUse", agent, sessionId: "", cwd, turn: 0 }, { kind: "deny", reason });
+    }
+    const rawRedirect = kind === "read" ? (agent === PATH_RANGE_AGENT ? HOOK_FAIL_REDIRECT.readPath : HOOK_FAIL_REDIRECT.read) : HOOK_FAIL_REDIRECT[kind];
+    const redirect = filterRedirectForProfile(rawRedirect, profile);
+    const diagnostic = HOOK_FAIL_LINE(errorLabel(err), row.toolNamePrefix);
+    const reason = prefixToolNames(redirect, row.toolNamePrefix) + "\n" +
+      (profile === "full" ? diagnostic : diagnostic.split(". Fix:")[0] + ".");
     return row.encode({ event: "PreToolUse", agent, sessionId: "", cwd, turn: 0 }, { kind: "deny", reason });
   } catch {
     return { stdout: "", exitCode: 0 };

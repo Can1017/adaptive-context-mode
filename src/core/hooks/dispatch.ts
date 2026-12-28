@@ -2,7 +2,7 @@
 // next to the hook bundle), D-M3-H2-1..7, D-M4-arch-5 and D-M4-H2-1..3 (compact "none" branches, decision rows).
 // One path per event. Every failure fails open: allow, one stderr line. Never block the host.
 // D-CI-PERF-7: node:fs through getBuiltinModule; a static ESM import of node:fs also loads fs/promises, readline and streams.
-const { lstatSync, readFileSync } = process.getBuiltinModule("node:fs") as typeof import("node:fs");
+const { lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } = process.getBuiltinModule("node:fs") as typeof import("node:fs");
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { AGENT_IDS, type AgentId } from "../contracts/agents.ts";
 import {
@@ -28,9 +28,14 @@ import { claudeDirOf, homeDirOf } from "../project/config-dir.ts";
 import { isInside } from "../project/contain.ts";
 import { metaGet, metaSet, metaTake } from "../store/db.ts";
 import { hostPidOf, writeHostSession } from "../store/host-session.ts";
-import { betKeyOfLabel, clearLostBets, hasBet, isLostBet, markLostBet, noteBet } from "../store/lost-bet.ts";
+import { betKeyOfLabel, betTimestamp, clearLostBets, hasBet, isLostBet, markLostBet, noteBet } from "../store/lost-bet.ts";
 import { canonicalKey } from "../journal/append.ts";
-import { hasAgentRows, hasSessionRows, lastSessionSeq, parseCompactBoundary, readLastPrompt, readMaxSeq, readRecallRows, readSessionEvents, readStateRows } from "../journal/read.ts";
+import { hasAgentRows, hasSessionRows, lastSessionSeq, parseCompactBoundary, readLastPrompt, readMaxSeq, readRecallRows, readRecentHints, readSessionEvents, readStateRows, wasEditedSince } from "../journal/read.ts";
+import { getPolicyMode, isAdaptiveEnabled, isLargeSourceEnabled, recordDecisionTrace } from "../policy/observe.ts";
+import { decideOutputPolicy, LARGE_SOURCE_MAX_BYTES, SOURCE_WINDOW_HARD_MAX_BYTES } from "../policy/output-decision.ts";
+import { selectSourceWindow } from "../policy/source-window.ts";
+import { extractTestLogEvidence } from "../policy/test-log.ts";
+import { EVIDENCE_DIR_ENV, isHookOnlyProfile, resolveResumeHintMode } from "../tools/profile.ts";
 import { queryUnits, readMaxSourceId, recallQueryText, sourceHandle, type SourceDraft } from "../store/fts.ts";
 import { renderState } from "../compaction/render.ts";
 import { pickRecall } from "../compaction/recall.ts";
@@ -86,10 +91,10 @@ export async function handleHook(agent: AgentId, raw: unknown, env: NodeJS.Proce
   const fail = (stage: string, err: unknown, line?: string): HookOutput => {
     if (row.installMode !== "in-process") {
       report(stage, err, line);
-      return failureOutput(agent, raw, err);
+      return failureOutput(agent, raw, err, "", env);
     }
     logHookError(env, agent, stage, err);
-    return { ...failureOutput(agent, raw, err), stderr: lineOf(stage, err, line).trimEnd(), label: errorLabel(err) };
+    return { ...failureOutput(agent, raw, err, "", env), stderr: lineOf(stage, err, line).trimEnd(), label: errorLabel(err) };
   };
   // D-1448-BUN-NODE-1 (#1448): under Bun, process.version is Bun's node-compat string, not a Node. The in-process host
   // runs on Bun itself, so the Node floor applies to the PATH node (doctor D2), never to this string.
@@ -152,7 +157,7 @@ function dispatch(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectConte
     case "SessionStart":
       return sessionStart(ev, row, project, env);
     case "UserPromptSubmit":
-      return userPromptSubmit(ev, row, project);
+      return userPromptSubmit(ev, row, project, env);
     case "PreToolUse":
       return preToolUse(ev, row, project, env);
     case "PostToolUse":
@@ -173,7 +178,11 @@ function withPrefix(template: string, row: AdapterRow): string {
 
 // D6: "host" sends the fixed pointer line only; "none" sends the full renderState block (§4.3 step 1.3,
 // §4.4 step 2.4). Rows are this session's journal, read once per compact delivery.
-function compactText(db: DbHandle, ev: CanonicalHookEvent, row: AdapterRow): string {
+function compactText(db: DbHandle, ev: CanonicalHookEvent, row: AdapterRow, env: NodeJS.ProcessEnv = process.env): string {
+  if (isHookOnlyProfile(env)) {
+    // Only omit generated MCP pointers. Paths and user text may themselves contain "ctx_".
+    return renderState(readStateRows(db, ev.sessionId), ev.turn ?? 0, undefined, null);
+  }
   if (row.compactSummary === "host") return prefixToolNames(COMPACT_POINTER_LINE, row.toolNamePrefix);
   return renderState(readStateRows(db, ev.sessionId), ev.turn ?? 0, undefined, row.toolNamePrefix);
 }
@@ -201,13 +210,25 @@ async function sessionStart(ev: CanonicalHookEvent, row: AdapterRow, project: Pr
     // delivery of the same compaction (no new row in between) stays silent.
     const onceKey = COMPACT_STATE_KEY + ":" + lastSessionSeq(db, ev.sessionId);
     if (!shouldHint(db, ev.sessionId, onceKey)) return ALLOW;
-    return { kind: "hint", text: compactText(db, ev, row), onceKey };
+    return { kind: "hint", text: compactText(db, ev, row, env), onceKey };
   }
   const db = await hookDb(project);
   // impl/12 §4.6 step 2, D-M5-P2-4: the OpenCode plugin's one `context` call per session reads and clears
   // the pending-compact marker here (handleHook is the one DB path); its stdout is the cache-stable payload.
   if (row.compactDelivery === "opencode-cache" && metaTake(db, PENDING_COMPACT_META_PREFIX + ev.sessionId) !== null) {
-    return { kind: "hint", text: compactText(db, ev, row), onceKey: PENDING_COMPACT_KEY };
+    return { kind: "hint", text: compactText(db, ev, row, env), onceKey: PENDING_COMPACT_KEY };
+  }
+  // In hook-only mode, ctx_resume is not exposed to the model; never emit RESUME_HINT.
+  if (isHookOnlyProfile(env)) return ALLOW;
+  // Suppress noisy ctx_resume hints on brand-new sessions with no journal history.
+  // Evaluated strictly BEFORE shouldHint() so we do not write a premature hint marker.
+  if (
+    ev.agent === "claude-code"
+    && resolveResumeHintMode(env) !== "always"
+    && ev.source !== "resume"
+    && !hasSessionRows(db, ev.sessionId)
+  ) {
+    return ALLOW;
   }
   if (!shouldHint(db, ev.sessionId, RESUME_HINT_KEY)) return ALLOW;
   return { kind: "hint", text: withPrefix(RESUME_HINT, row), onceKey: RESUME_HINT_KEY }; // D-M3-H2-2
@@ -215,10 +236,10 @@ async function sessionStart(ev: CanonicalHookEvent, row: AdapterRow, project: Pr
 
 // ---------- §4.4 UserPromptSubmit ----------
 
-async function userPromptSubmit(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext): Promise<Decision> {
+async function userPromptSubmit(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext, env: NodeJS.ProcessEnv): Promise<Decision> {
   const body = ev.prompt ?? "";
   // D-FU-GCH-2: decided before this turn's own prompt row is queued, so that row never counts as "something to resume".
-  const resume = await firstTurnResume(ev, row, project);
+  const resume = await firstTurnResume(ev, row, project, env);
   // D-1532-HOST-MESSAGE-1: a host message is not a user prompt (ADR-0009 §1): no prompt row, no option echo, no recall.
   // Its whole text stays searchable as a session source named by its tag.
   const hostTag = hostMessageTag(ev.agent, body);
@@ -237,7 +258,7 @@ async function userPromptSubmit(ev: CanonicalHookEvent, row: AdapterRow, project
     // §4.4 step 2.2: DELETE ... RETURNING inside BEGIN IMMEDIATE, so the delivery fires once.
     if (metaTake(db, PENDING_COMPACT_META_PREFIX + ev.sessionId) !== null) {
       applySpool(project, db);
-      return { kind: "hint", text: compactText(db, ev, row), onceKey: PENDING_COMPACT_KEY };
+      return { kind: "hint", text: compactText(db, ev, row, env), onceKey: PENDING_COMPACT_KEY };
     }
   }
   if (resume !== null) return resume;
@@ -265,7 +286,8 @@ export function hostMessageTag(agent: AgentId, text: string): string | null {
 // no journal row yet (a host-resumed session keeps its id and its rows, and the host replays that history
 // itself). The marker is the SessionStart one (RESUME_HINT_KEY, same session id), so the hint fires at most
 // once per session. It fires only when this worktree already holds a journal row of this agent.
-async function firstTurnResume(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext): Promise<Decision | null> {
+async function firstTurnResume(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext, env: NodeJS.ProcessEnv = process.env): Promise<Decision | null> {
+  if (isHookOnlyProfile(env)) return null;
   if (row.eventMap.SessionStart !== undefined || ev.sessionId === "") return null;
   const db = await hookDb(project);
   if (hasSessionRows(db, ev.sessionId)) return null;
@@ -406,9 +428,21 @@ function toolSetSources(ev: CanonicalHookEvent, project: ProjectContext, env: No
 // ---------- §4.5 PreToolUse ----------
 
 async function preToolUse(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext, env: NodeJS.ProcessEnv): Promise<Decision> {
+  const t0 = performance.now();
+  const mode = getPolicyMode(env);
   const rules = readUserRules(project.worktree, ev.agent, env);
   const userDeny = rules === null ? null : rules.deny;
-  const decision0 = decide(ev, row, userDeny, project, rules === null ? [] : rules.ask);
+  let hintText = "";
+  // Only open the session DB on PreToolUse when adaptive Tier-2 large-file range guidance may apply on Claude Code.
+  if (ev.agent === "claude-code" && isLargeSourceEnabled(mode) && ev.tool?.canonicalName === "Read" && ev.sessionId !== "") {
+    try {
+      const db = await hookDb(project);
+      hintText = readRecentHints(db, ev.sessionId);
+    } catch {
+      hintText = "";
+    }
+  }
+  const decision0 = decide(ev, row, userDeny, project, rules === null ? [] : rules.ask, hintText, env);
   let decision = decision0;
   if (decision0.kind === "deny" && isSubagentCall(ev) && !isUserPolicyDeny(decision0.reason, row)) {
     // Case A keeps decision0 (D-M3-H2-4); case B names the run.mjs wrapper for a shell call.
@@ -422,10 +456,22 @@ async function preToolUse(ev: CanonicalHookEvent, row: AdapterRow, project: Proj
     if (subCase === "B" && tool !== undefined && isShell(tool, row)) decision = caseB(ev, row, decision0, userDeny);
     else if (subCase !== "A" && runs) decision = ALLOW;
   }
-  // D-1558-NO-CTX-TOOLS-1 (#1558): a redirect names ctx_execute; a host that did not take it runs the call. The user's own
-  // rules stay (D-M3-H2-5).
-  if (decision.kind === "deny" && ev.ctxTools === false && !isUserPolicyDeny(decision.reason, row)) return ALLOW;
-  return decision; // no PreToolUse hint, so no throttle marker and no DB touch (D-M7-RR-2)
+  // D-1558-NO-CTX-TOOLS-1 (#1558): a redirect names ctx_execute; a host that did not take it runs the call.
+  // In hook-only mode, preserve native range-read denies (which do not reference ctx_*) and all user deny rules.
+  const hookOnly = isHookOnlyProfile(env);
+  if (decision.kind === "deny" && !isUserPolicyDeny(decision.reason, row)) {
+    if (ev.ctxTools === false) return ALLOW;
+    if (hookOnly && decision.reason.includes("ctx_")) return ALLOW;
+  }
+  if (decision.kind === "deny" && ev.tool?.canonicalName === "Read" && decision.reason.includes("Suggested range")) {
+    recordDecisionTrace({
+      ts: Date.now(), mode, stage: "pre", tool: ev.tool.canonicalName, outputType: "source",
+      rawBytes: 0, strategy: "deny-guided", reason: "large-file-range-guidance",
+      budgetBytes: 0, returnedBytes: Buffer.byteLength(decision.reason, "utf8"),
+      selectedRange: null, fallback: false, durationMs: Number((performance.now() - t0).toFixed(3)),
+    }, env);
+  }
+  return decision; // no PreToolUse hint, so no throttle marker (D-M7-RR-2)
 }
 
 function isShell(tool: ToolCall, row: AdapterRow): boolean {
@@ -503,6 +549,10 @@ async function postToolUse(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
     if (isSubagentCall(ev) && tool.callId !== undefined) {
       writeDetached(project, { t: "sub", callId: tool.callId, agent: ev.agent, subagent: ev.agentType || SUBAGENT_NO_TYPE }, "journal");
     }
+    // Phase 4: detect cross-tool readbacks via ctx_execute(file=...) or ctx_execute shell cat/sed on a previously replaced Read.
+    if (isAdaptiveEnabled(getPolicyMode(env)) && ev.sessionId !== "" && tool.canonicalName === "ctx_execute" && !ev.result?.isError) {
+      await recordCrossToolReadback(ev, project, tool);
+    }
     return ALLOW;
   }
   const result = ev.result ?? { isError: false, bytes: 0 };
@@ -553,14 +603,46 @@ function ownRead(ev: CanonicalHookEvent, tool: ToolCall, env: NodeJS.ProcessEnv)
   return p !== undefined && isOwnFile(ev.agent, ev.cwd, p, env);
 }
 
+// Helper for hook-only dynamic output replacement: only allow replacing when a reliable,
+// isolated raw evidence file exists and is verified readable.
+function ensureEvidenceFile(
+  persistedFile: string | undefined,
+  text: string,
+  callId: string | undefined,
+  env: NodeJS.ProcessEnv,
+): string | null {
+  if (persistedFile !== undefined && persistedFile !== "") return persistedFile;
+  const dir = env[EVIDENCE_DIR_ENV]?.trim();
+  if (!dir) return null;
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const safeId = (callId ?? String(Date.now())).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 24) || "out";
+    const filePath = join(dir, `bash-${safeId}.log`);
+    writeFileSync(filePath, text, { encoding: "utf8", mode: 0o600 });
+    const st = statSync(filePath);
+    if (!st.isFile() || st.size !== Buffer.byteLength(text, "utf8")) return null;
+    return filePath;
+  } catch {
+    return null;
+  }
+}
+
 async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext, env: NodeJS.ProcessEnv,
   tool: ToolCall, result: ToolResultInfo, text: string, persistedFile?: string): Promise<Decision> {
+  const t0 = performance.now();
+  const mode = getPolicyMode(env);
+  const hookOnly = isHookOnlyProfile(env);
+  const hasCtxTools = ev.ctxTools !== false && !hookOnly;
   // step 5: replace, DECISIONS-r9 F1 split. Subagent case B/C (ADR-0016), and the main agent on a row
   // with a replace channel ("run, then replace", D-M7-RR-1, DECISIONS-r10 (1)).
   // D-R41-READ-OFFSET-1 (#1314) and D-1392-OMP-RANGE-1 (#1392): the user asked for these lines.
   if (boundedRead(tool) || ompRangedRead(ev, tool)) {
-    await rangedAfterBet(ev, row, project, tool); // D-0027-LOSTBET-1 case b, D-1446-OMP-LOSTBET-1
+    await rangedAfterBet(ev, row, project, tool, env); // D-0027-LOSTBET-1 case b, D-1446-OMP-LOSTBET-1
     return ALLOW;
+  }
+  // Phase 4: detect Bash cat/sed/head/tail readbacks on files whose Read was replaced earlier (without edit in between).
+  if (isAdaptiveEnabled(mode) && ev.sessionId !== "" && isShell(tool, row) && !result.isError) {
+    await recordCrossToolReadback(ev, project, tool);
   }
   if (result.bytes <= REPLACE_TRIGGER_BYTES) return ALLOW; // D-M7-SV-1
   if (ompSpillRead(ev, tool)) return ALLOW; // D-1444-OMP-SPILL-1 (#1444): omp's own spill file, which omp told the model to read
@@ -571,9 +653,9 @@ async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
   // ADR-0001: one path per row, no runtime fallback. A row with no replace channel gets no replace decision on
   // any path, the subagent one too (D-STATS-RET-2): its encoder drops it, so the model gets the whole output.
   if (!hasReplace(row)) return ALLOW;
-  // D-1558-NO-CTX-TOOLS-1 (#1558, as D-1382-NO-ROUTE-1): a host that did not take ctx_search has no call that opens the
-  // handle, so the replace is a dead end: the output reaches it whole.
-  if (ev.ctxTools === false) return ALLOW;
+  // Separate MCP availability from native recovery availability:
+  // If host has no ctx tools AND we are NOT in hook-only mode, preserve upstream passthrough.
+  if (ev.ctxTools === false && !hookOnly) return ALLOW;
   // D-CC-POINTER-1 (#1342, ADR-0016 line 16): every caller keeps the same replace budget; case A is no passthrough.
   // The pointer names only what the caller can call: ctx_search for the main session and case A, the plain
   // SUBAGENT_HANDLE_LINE for case B and C. D-CC-POINTER-4: the subagent label carries the call id, as mainLabel does.
@@ -595,32 +677,91 @@ async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
   } else {
     label = mainLabel(tool, ev);
   }
-  // D-M7-RR-3: no description -> the command text, file path, pattern or URL, never an empty query.
-  // D-CC-POINTER-2 (#1358): an MCP input has none of them, so the tool name is the last field.
-  // D-1445-READ-QUERY-1 (#1445): a Pi, OMP or OpenCode read names its file under READ_PATH_KEYS (path, filePath),
-  // and OMP gives its intent in `i`: both come before the tool name, so the query is the file, not "read".
   const intent = [tool.input.description, tool.input.command, tool.input.file_path, tool.input.pattern, tool.input.url,
     ...READ_PATH_KEYS.map((k) => tool.input[k]), tool.input.i, tool.name]
     .map(str).find((v) => v.trim() !== "") ?? tool.canonicalName;
-  // One chunk pass for both forms (D-M7-FT-2): the stored chunks and the selected chunks are the same
-  // array, so the in-memory selection equals selectChunks over the stored source without reading it back.
-  const chunks = chunkText(text, "text", REPLACE_CHUNK_BYTES); // D-M7-SV-1: small chunks, line-aligned cuts
-  // D-CR3-HANDLE-1: the handle is the short id of the stored row. Up to SYNC_INDEX_MAX_BYTES the whole write
-  // is sync; above it (F1) only the source row is written now (one small row, D-CR3-HANDLE-2) and the
-  // chunks and line units follow detached under that id, so the handle never falls back to the long label.
-  // D-1545-AFTER-ANSWER-1 (#1545): they land after the answer, in pieces, from a spool file this run claims first.
-  // D-1401-SPOOL-1 (#1401): under another process's write lock the write goes to the project spool and the next
-  // hook write applies it. A source row not written yet has no id, so the handle is its label (pickSource reads both).
   const db = await hookDb(project);
   // D-0027-LOSTBET-1 (ADR-0027 D3, FR5): the bet on this tool key was lost in this session, so the output passes
   // whole up to OUTPUT_CAP (one primary-key lookup). Over OUTPUT_CAP it is still replaced (ADR-0008).
   const betOn = betKey(ev, tool);
-  if (result.bytes <= OUTPUT_CAP && betOn !== "" && isLostBet(db, ev.sessionId, betOn)) return ALLOW;
-  // D-1402-PLUGIN-CALL-1, D-1471-SCRIPT-CALL-1: a call that returns to a plugin mod or a script, not to the model.
+  const lostBetHit = result.bytes <= OUTPUT_CAP && betOn !== "" && isLostBet(db, ev.sessionId, betOn);
+  const filePath = READ_PATH_KEYS.map((k) => tool.input[k]).find((v): v is string => typeof v === "string" && v !== "");
+  const policy = decideOutputPolicy({
+    mode,
+    agent: ev.agent,
+    canonicalTool: tool.canonicalName,
+    filePath,
+    input: tool.input,
+    rawBytes: result.bytes,
+    text,
+    ranged: false,
+    lostBet: lostBetHit,
+  });
+  if (policy.strategy === "passthrough") {
+    recordDecisionTrace({
+      ts: Date.now(), mode, stage: "post", tool: tool.canonicalName, outputType: policy.outputType,
+      rawBytes: result.bytes, strategy: "passthrough", reason: policy.reason,
+      budgetBytes: policy.budgetBytes, returnedBytes: result.bytes,
+      selectedRange: null, fallback: false, durationMs: Number((performance.now() - t0).toFixed(3)),
+    }, env);
+    return ALLOW;
+  }
+  const wholeRead = RANGE_READ_TOOLS.includes(tool.canonicalName);
+  // In hook-only mode (no MCP tools exposed), only replace when there is a reliable native recovery path:
+  //   1) Claude Code source Read -> native Read(file_path, offset, limit) / Grep on the real file.
+  //   2) Recognized test-log dynamic output -> ONLY when a verified raw evidence file exists on disk.
+  //   Everything else passes through untouched so no irrecoverable output is lost.
+  let nativeEvidencePath: string | null = null;
+  if (!hasCtxTools) {
+    const canSourceRecover = policy.strategy === "source" && wholeRead && ev.agent === "claude-code" && Boolean(filePath);
+    if (!canSourceRecover) {
+      if (policy.strategy === "test-log") {
+        nativeEvidencePath = ensureEvidenceFile(persistedFile, text, tool.callId, env);
+      }
+      if (nativeEvidencePath === null) {
+        recordDecisionTrace({
+          ts: Date.now(), mode, stage: "post", tool: tool.canonicalName, outputType: policy.outputType,
+          rawBytes: result.bytes, strategy: "passthrough", reason: "hook-only-no-native-recovery",
+          budgetBytes: policy.budgetBytes, returnedBytes: result.bytes,
+          selectedRange: null, fallback: true, durationMs: Number((performance.now() - t0).toFixed(3)),
+        }, env);
+        return ALLOW;
+      }
+    }
+  }
+  const prompt = await lastPrompt(project, ev.sessionId);
+  let recentHints = prompt;
+  if (policy.strategy === "source" || policy.outputType === "source") {
+    try {
+      const more = readRecentHints(db, ev.sessionId);
+      if (more !== "") recentHints = prompt + "\n" + more;
+    } catch {
+      // Keep prompt alone on read error
+    }
+  }
+  const win = policy.strategy === "source" && wholeRead && ev.agent === "claude-code"
+    ? selectSourceWindow(text, {
+      hintText: recentHints,
+      filePath,
+      budgetBytes: policy.budgetBytes,
+      hardMaxBytes: mode === "head" ? policy.budgetBytes : SOURCE_WINDOW_HARD_MAX_BYTES,
+      headOnly: mode === "head",
+    }) : undefined;
+  // No relevant symbol or block: avoid silently picking the file head. Decide
+  // before indexing or creating a readback watch. Large files still respect the cap.
+  if (win?.fallback && result.bytes <= OUTPUT_CAP && mode !== "head") {
+    recordDecisionTrace({
+      ts: Date.now(), mode, stage: "post", tool: tool.canonicalName, outputType: "source",
+      rawBytes: result.bytes, strategy: "passthrough", reason: "no-anchor-passthrough",
+      budgetBytes: policy.budgetBytes, returnedBytes: result.bytes, selectedRange: null,
+      fallback: true, durationMs: Number((performance.now() - t0).toFixed(3)),
+    }, env);
+    return ALLOW;
+  }
+  // One chunk pass for both forms (D-M7-FT-2): the stored chunks and the selected chunks are the same
+  // array, so the in-memory selection equals selectChunks over the stored source without reading it back.
+  const chunks = chunkText(text, "text", REPLACE_CHUNK_BYTES); // D-M7-SV-1: small chunks, line-aligned cuts
   const toCaller = pluginMcpCall(tool) || isScriptCall(ev);
-  // D-0027-LOSTBET-1 case b, D-1507-READ-BACK-1 (#1507): a full Read to the model notes the bet on its file in the
-  // source row's own write transaction, under this source's handle, so a later ranged Read of the file (case b) and an
-  // in-order read-back of this source (case a) both find the file key. No extra commit.
   const bet = !toCaller && RANGE_READ_TOOLS.includes(tool.canonicalName) && betOn !== "" ? { bet: betOn } : {};
   const op: SpoolOp = { t: "src", id: null, src: { ...sourceRowOf(project, ev.sessionId, label), ...bet }, text, max: REPLACE_CHUNK_BYTES, units: true };
   let sourceId: number | null;
@@ -629,45 +770,119 @@ async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
   } else {
     sourceId = indexAfterAnswer(project, db, op, chunks); // D-1545-AFTER-ANSWER-1
   }
-  // D-1402-PLUGIN-CALL-1 (#1402): a plugin mod's MCP call (host id prefix toolu_plugin_) returns to the mod, not to the
-  // model, so the mod gets the output whole (it may JSON.parse it). The text is indexed above; model calls stay replaced.
-  // D-1471-SCRIPT-CALL-1 (#1471): a Code Mode script call (repl_, toolu_cc_) of any tool returns to the script the same way.
   if (toCaller) return ALLOW;
   const handle = sourceId === null ? label : sourceHandle(sourceId);
-  // D-0027-LOSTBET-1 case b: a spooled source (no id yet) notes the bet now, so a ranged Read before the spool drains
-  // still marks a lost bet; the drained source row writes its handle over it (D-1507-READ-BACK-1).
   if (sourceId === null && "bet" in bet && !hasBet(db, ev.sessionId, betOn)) noteBet(db, ev.sessionId, betOn, handle);
-  // D-M7-SV-5: rank by the intent and the session's last user prompt (any word), so a bare cat still
-  // returns the line the user asked for. The more line keeps the intent. No prompt -> intent alone.
-  const prompt = await lastPrompt(project, ev.sessionId);
   const rankQuery = prompt.trim() === "" ? undefined : intent + " " + prompt;
-  // D-M2-SHAPE-1: a parser-found shape (JSON rows, a line log) gives its rare units the query names, whole,
-  // within the same budget, plus the handle. No shape or no named rare unit -> the BM25 pick below, unchanged.
-  // D-CR3-HANDLE-1: one handle line replaces the more line and counts inside the budget. The budget per
-  // replace is the size bound of D-CR3-HANDLE-1 (REPLACE_RETURN_BYTES of selection + the more line with the full
-  // label); the selection gets that budget minus the handle line, so the selection plus the handle line never grows.
-  // D-CC-POINTER-2: on claude-code the search.mjs twin comes on top of that bound (two absolute paths, about 120-250 B).
-  // D-HA-GEMINI-HINT-1: a second query of the prompt words the output holds, so the call returns the asked line.
-  // D-1480-STUB-READ-1 (#1480): a whole Read names the ordered read as its one call, and its twin reads in order too.
-  const wholeRead = RANGE_READ_TOOLS.includes(tool.canonicalName);
-  const asked = caller.ctx ? askedWords(intent, prompt, text) : "";
+  const asked = caller.ctx && hasCtxTools ? askedWords(intent, prompt, text) : "";
   const handleLine = !caller.ctx ? SUBAGENT_HANDLE_LINE(handle, result.bytes, caller.read)
     : wholeRead ? REPLACE_READ_LINE(handle, lineCount(text), row.toolNamePrefix, asked)
     : REPLACE_HANDLE_LINE(intent, handle, result.bytes, row.toolNamePrefix, asked);
-  // D-1480-STUB-READ-1: a whole Read keeps the selection budget of the path-query line, so the shown lines stay the same
-  // and the stub changes by the line only.
   const budgetLine = caller.ctx && wholeRead ? REPLACE_HANDLE_LINE(intent, handle, result.bytes, row.toolNamePrefix, asked) : handleLine;
-  const budget = replaceBudget(budgetLine, moreLine(intent, label));
-  // D-CC-POINTER-2 (#1358): on the claude-code row a caller with a shell also gets the MCP-free search.mjs call,
-  // which works when the MCP server is not connected. It sits after the budget: the selection is unchanged.
-  // D-CC-POINTER-6 (#1406): a file the host persisted and this hook read is named after the budget too, for a caller with Read.
-  // The search.mjs twin takes a source id; a spooled source (no id yet) keeps the ctx_search line alone.
-  const pointer = handleLine + (caller.shell && ev.agent === RUN_WRAPPER_AGENT && sourceId !== null ? searchTwin(handle, wholeRead ? "" : intent, project) : "")
+  const upstreamBudget = replaceBudget(budgetLine, moreLine(intent, label));
+  const pointer = handleLine + (caller.shell && ev.agent === RUN_WRAPPER_AGENT && sourceId !== null && hasCtxTools ? searchTwin(handle, wholeRead ? "" : intent, project) : "")
     + (persistedFile !== undefined && canRead ? PERSISTED_FILE_LINE(persistedFile) : "");
+
+  // Phase 4 strategy A: contiguous source window with exact real line numbers (Claude Code only).
+  if (win !== undefined) {
+    const activePointer = hasCtxTools
+      ? pointer
+      : `[Source window L${win.startLine}-${win.endLine}/${win.totalLines} (${result.bytes} B); use Read(file_path, offset, limit) or Grep to inspect other lines]`;
+    if (win.reason === "single-line-exceeds-budget" && win.omittedLine !== undefined) {
+      const recovery = hasCtxTools ? "ctx_search or ranged Read" : "ranged Read or Grep";
+      const notice = `[Line ${win.omittedLine.line} is ${win.omittedLine.bytes} B, exceeding window budget (${policy.budgetBytes} B); omitted — use ${recovery}]`;
+      const out = replaceOutput(notice, activePointer);
+      recordDecisionTrace({
+        ts: Date.now(), mode, stage: "post", tool: tool.canonicalName, outputType: policy.outputType,
+        rawBytes: result.bytes, strategy: "source", reason: win.reason,
+        budgetBytes: policy.budgetBytes, returnedBytes: Buffer.byteLength(out, "utf8"),
+        selectedRange: null, fallback: true, durationMs: Number((performance.now() - t0).toFixed(3)),
+      }, env);
+      // Omit startLine so claude-code.ts::readFile() does not assign a real source line number to the notice.
+      return { kind: "replace", output: out };
+    }
+    const out = replaceOutput(win.text, activePointer);
+    recordDecisionTrace({
+      ts: Date.now(), mode, stage: "post", tool: tool.canonicalName, outputType: policy.outputType,
+      rawBytes: result.bytes, strategy: "source", reason: win.reason,
+      budgetBytes: policy.budgetBytes, returnedBytes: Buffer.byteLength(out, "utf8"),
+      selectedRange: `${win.startLine}-${win.endLine}/${win.totalLines}`,
+      fallback: win.fallback, durationMs: Number((performance.now() - t0).toFixed(3)),
+    }, env);
+    return { kind: "replace", output: out, startLine: win.startLine };
+  }
+
+  // Phase 4 strategy B: structured test-failure log extractor (replaceable paths only).
+  if (policy.strategy === "test-log") {
+    const extracted = extractTestLogEvidence(text, policy.budgetBytes);
+    if (extracted !== null) {
+      const activePointer = hasCtxTools
+        ? pointer
+        : `[Test log summary (${extracted.keptEntries}/${extracted.totalEntries} entries, ${result.bytes} B raw); full output saved at ${nativeEvidencePath}; use Read(file_path, offset, limit) or Grep]`;
+      const out = replaceOutput(extracted.text, activePointer);
+      recordDecisionTrace({
+        ts: Date.now(), mode, stage: "post", tool: tool.canonicalName, outputType: "test-log",
+        rawBytes: result.bytes, strategy: "test-log", reason: `test-log-${extracted.kind}`,
+        budgetBytes: policy.budgetBytes, returnedBytes: Buffer.byteLength(out, "utf8"),
+        selectedRange: `${extracted.keptEntries}/${extracted.totalEntries}`,
+        fallback: false, durationMs: Number((performance.now() - t0).toFixed(3)),
+      }, env);
+      return { kind: "replace", output: out };
+    }
+    if (!hasCtxTools) {
+      recordDecisionTrace({
+        ts: Date.now(), mode, stage: "post", tool: tool.canonicalName, outputType: "test-log",
+        rawBytes: result.bytes, strategy: "passthrough", reason: "hook-only-unrecognized-test-log",
+        budgetBytes: policy.budgetBytes, returnedBytes: result.bytes,
+        selectedRange: null, fallback: true, durationMs: Number((performance.now() - t0).toFixed(3)),
+      }, env);
+      return ALLOW;
+    }
+  }
+
+  // Phase 4 "budget" / "budget_same_chunk" / "adaptive_no_window" controls.
+  // Explicitly guarded by mode !== "upstream" so upstream mode matches pinned 3c6aebe4 byte-for-byte.
+  if (
+    mode !== "upstream" &&
+    policy.outputType === "source" &&
+    wholeRead &&
+    (policy.reason === "budget-baseline-source" || policy.reason === "ablation-no-window" || policy.reason === "budget-same-chunk")
+  ) {
+    const chosenChunks = policy.reason === "budget-same-chunk"
+      ? chunks // Keep exact upstream 48 B chunks to isolate budget size from chunk granularity
+      : chunkText(text, "text", Math.min(MAX_CHUNK_BYTES, policy.budgetBytes));
+    const selected = selectChunksInMemory(chosenChunks, intent, policy.budgetBytes, label, rankQuery);
+    const out = selected.more !== null ? replaceOutput(selected.text, pointer) : selected.text;
+    recordDecisionTrace({
+      ts: Date.now(), mode, stage: "post", tool: tool.canonicalName, outputType: "source",
+      rawBytes: result.bytes, strategy: "default", reason: policy.reason,
+      budgetBytes: policy.budgetBytes, returnedBytes: Buffer.byteLength(out, "utf8"),
+      selectedRange: null, fallback: false, durationMs: Number((performance.now() - t0).toFixed(3)),
+    }, env);
+    return { kind: "replace", output: out };
+  }
+
+  // Default upstream path (shapeDigest -> BM25 chunk selection).
   const digest = shapeDigest(text, rankQuery ?? intent, SHAPE_RETURN_BYTES); // D-M2-JSON-1
-  if (digest !== null) return { kind: "replace", output: replaceOutput(digest, pointer) };
-  const selected = selectChunksInMemory(chunks, intent, budget, label, rankQuery);
-  return { kind: "replace", output: selected.more !== null ? replaceOutput(selected.text, pointer) : selected.text };
+  if (digest !== null) {
+    const out = replaceOutput(digest, pointer);
+    recordDecisionTrace({
+      ts: Date.now(), mode, stage: "post", tool: tool.canonicalName, outputType: policy.outputType,
+      rawBytes: result.bytes, strategy: "default", reason: "upstream-shape-digest",
+      budgetBytes: SHAPE_RETURN_BYTES, returnedBytes: Buffer.byteLength(out, "utf8"),
+      selectedRange: null, fallback: policy.strategy === "test-log", durationMs: Number((performance.now() - t0).toFixed(3)),
+    }, env);
+    return { kind: "replace", output: out };
+  }
+  const selected = selectChunksInMemory(chunks, intent, upstreamBudget, label, rankQuery);
+  const out = selected.more !== null ? replaceOutput(selected.text, pointer) : selected.text;
+  recordDecisionTrace({
+    ts: Date.now(), mode, stage: "post", tool: tool.canonicalName, outputType: policy.outputType,
+    rawBytes: result.bytes, strategy: "default", reason: policy.reason,
+    budgetBytes: upstreamBudget, returnedBytes: Buffer.byteLength(out, "utf8"),
+    selectedRange: null, fallback: policy.strategy === "test-log", durationMs: Number((performance.now() - t0).toFixed(3)),
+  }, env);
+  return { kind: "replace", output: out };
 }
 
 type Caller = { ctx: boolean; shell: boolean; read: boolean };
@@ -694,16 +909,59 @@ function betKey(ev: CanonicalHookEvent, tool: ToolCall): string {
 }
 
 // D-0027-LOSTBET-1 case b (ADR-0027 FR5): a ranged Read of a file whose full Read was replaced in this session is a lost
-// bet on that file. Two primary-key lookups; the mark is written once. A failure leaves the bet as today (section 12).
-async function rangedAfterBet(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext, tool: ToolCall): Promise<void> {
+// bet on that file — unless an edit touched the file after the bet was placed (legitimate post-edit re-read).
+async function rangedAfterBet(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext, tool: ToolCall, env: NodeJS.ProcessEnv = process.env): Promise<void> {
   if (ev.sessionId === "" || !hasReplace(row)) return;
   const key = betKey(ev, tool);
   if (key === "") return;
   try {
     const db = await hookDb(project);
-    if (hasBet(db, ev.sessionId, key) && !isLostBet(db, ev.sessionId, key)) markLostBet(db, ev.sessionId, key, "ranged-read", tool.callId ?? "");
+    if (!hasBet(db, ev.sessionId, key) || isLostBet(db, ev.sessionId, key)) return;
+    if (isAdaptiveEnabled(getPolicyMode(env))) {
+      const ts = betTimestamp(db, ev.sessionId, key);
+      const colon = key.indexOf(":");
+      const absPath = colon >= 0 ? key.slice(colon + 1) : "";
+      if (ts !== null && absPath !== "" && wasEditedSince(db, ev.sessionId, absPath, ts)) return;
+    }
+    markLostBet(db, ev.sessionId, key, "ranged-read", tool.callId ?? "");
   } catch {
     // ADR-0027 section 12: never blocks the tool
+  }
+}
+
+// Phase 4: detect cross-tool readbacks (single Bash cat/sed/head/tail/nl or ctx_execute file/cat) on files
+// whose Read was replaced earlier in this session (skipping errors, compound commands, and post-edit re-reads).
+async function recordCrossToolReadback(ev: CanonicalHookEvent, project: ProjectContext, tool: ToolCall): Promise<void> {
+  if (ev.result?.isError) return;
+  try {
+    const candidates: string[] = [];
+    const fileArg = str(tool.input.file);
+    if (fileArg !== "") candidates.push(resolve(ev.cwd, fileArg));
+    const cmd = (str(tool.input.command) || str(tool.input.code)).trim();
+    // Skip compound shell commands (`&&`, `||`, `;`, `|`) to avoid falsely blaming unrelated paths.
+    if (cmd !== "" && !/(?:&&|\|\||[;|])/.test(cmd)) {
+      const m = cmd.match(/^(?:cat|sed|head|tail|nl)\s+(.+)$/);
+      if (m) {
+        const parts = m[1].split(/\s+/).map((p) => p.replace(/^["']|["']$/g, ""));
+        for (const p of parts) {
+          if (p === "" || p.startsWith("-")) continue;
+          if (/\.[A-Za-z0-9]{1,8}$/.test(p)) {
+            candidates.push(resolve(ev.cwd, p));
+          }
+        }
+      }
+    }
+    if (candidates.length === 0) return;
+    const db = await hookDb(project);
+    for (const abs of new Set(candidates)) {
+      const key = "Read:" + abs;
+      if (!hasBet(db, ev.sessionId, key) || isLostBet(db, ev.sessionId, key)) continue;
+      const ts = betTimestamp(db, ev.sessionId, key);
+      if (ts !== null && wasEditedSince(db, ev.sessionId, abs, ts)) continue;
+      markLostBet(db, ev.sessionId, key, "cross-tool-read", tool.callId ?? "");
+    }
+  } catch {
+    // Fail open: feedback tracking never blocks tool execution.
   }
 }
 

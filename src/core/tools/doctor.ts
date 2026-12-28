@@ -7,7 +7,7 @@ import { basename, dirname, join } from "node:path";
 import { z } from "zod/v4";
 import { getAdapter } from "../../adapters/table.ts";
 import {
-  D5_LAST_HOOK_ERROR, D5_PAST_HOOK_ERROR, DOCTOR_CHECK_ORDER, DOCTOR_DOCS_LABEL, DOCTOR_DOCS_LINK, DOCTOR_LABEL, OWNER_PID_EXT, OWNERS_DIR_NAME,
+  ADAPTIVE_UPDATE_HELP, D5_LAST_HOOK_ERROR, D5_PAST_HOOK_ERROR, DOCTOR_CHECK_ORDER, DOCTOR_DOCS_LABEL, DOCTOR_DOCS_LINK, DOCTOR_LABEL, OWNER_PID_EXT, OWNERS_DIR_NAME,
   NATIVE_INSTALL, OMP_LIST_COMMAND, PI_LIST_COMMAND, PROJECTS_DIR_NAME, REPORT_ENV_ENUMS, BUNDLE_SHA, DOCTOR_GIT_TIMEOUT_MS, REPORT_CAP, REPORT_SOURCE_LABEL,
 } from "../contracts/constants.ts";
 import { CtxError } from "../contracts/errors.ts";
@@ -72,6 +72,7 @@ async function codexDb(project: ProjectContext, adapter: AdapterRow): Promise<Db
 
 /** D-1340-AGY-D1-1: the D1 update hint. On a host we do not support, the supported agent's own update command would be false advice (#1340), so D1 shows the unsupported-host line instead. */
 export function d1UpdateCommand(agent: AgentId, env: NodeJS.ProcessEnv, other: UnsupportedHost | undefined, hostMajor?: number, bundleDir?: string): string {
+  if (agent === "claude-code" && other === undefined) return ADAPTIVE_UPDATE_HELP;
   return other === undefined ? hostUpdateCommand(agent, env, process.platform, hostMajor, bundleDir) : UNSUPPORTED_HOST_LINE(other.name);
 }
 

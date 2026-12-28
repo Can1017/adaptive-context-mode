@@ -4,7 +4,7 @@
 // D-R44-UPGRADE-NATIVE-1 (#1309): no git clone; every agent updates with its own command (UPGRADE_HOST_COMMAND).
 import { z } from "zod/v4";
 import {
-  TABLE_CELL_SEP, TABLE_PIPE, TABLE_PIPE_ESCAPED, TABLE_ROW_END, TABLE_ROW_START, UPGRADE_DEFAULT_MODE,
+  ADAPTIVE_UPDATE_HELP, ADAPTIVE_REMOVE_HELP, TABLE_CELL_SEP, TABLE_PIPE, TABLE_PIPE_ESCAPED, TABLE_ROW_END, TABLE_ROW_START, UPGRADE_DEFAULT_MODE,
   UPGRADE_HOST_AREA, UPGRADE_HOST_COMMAND, UPGRADE_MODES, UPGRADE_NOT_FOUND, UPGRADE_PLUGIN_ROOT_AREA,
   UPGRADE_RESTART_LINE, UPGRADE_TABLE_HEADER, UPGRADE_TABLE_RULE,
 } from "../contracts/constants.ts";
@@ -105,6 +105,10 @@ export async function runUpgrade(input: CtxUpgradeInput, deps: UpgradeDeps): Pro
 }
 
 async function handler(input: CtxUpgradeInput, ctx: ToolContext): Promise<ToolReply> {
+  // This fork is loaded with --plugin-dir. Never rewrite or uninstall a separate marketplace copy.
+  if (ctx.agent === "claude-code") {
+    return { text: input.mode === "uninstall" ? ADAPTIVE_REMOVE_HELP : ADAPTIVE_UPDATE_HELP, isError: false, sandboxBytes: 0 };
+  }
   return runUpgrade(input, { project: ctx.project, env: process.env, signal: ctx.signal, hostMajor: ctx.hostMajor });
 }
 

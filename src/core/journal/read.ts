@@ -196,3 +196,33 @@ export function lastSessionSeq(db: DbHandle, sessionId: string): number {
   const row = db.raw.prepare("SELECT MAX(seq) AS m FROM events WHERE session_id = ?").get(sessionId) as { m: number | null } | undefined;
   return row?.m ?? 0;
 }
+
+/** Phase 4: recent causal context hints from this session (strictly earlier events, no future leakage). */
+export function readRecentHints(db: DbHandle, sessionId: string, limit = 8): string {
+  if (sessionId === "") return "";
+  const rows = db.raw
+    .prepare(
+      "SELECT kind, key, path, body FROM events " +
+      "WHERE session_id = ? AND kind IN ('prompt', 'cmd', 'edit') " +
+      "ORDER BY seq DESC LIMIT ?",
+    )
+    .all(sessionId, limit) as Array<{ kind: string; key: string | null; path: string | null; body: string }>;
+  const parts: string[] = [];
+  for (const r of rows) {
+    if (r.kind === "prompt" && r.body) parts.push(r.body.slice(0, 1200));
+    else if (r.kind === "cmd" && r.key) parts.push(r.key.slice(0, 240));
+    else if (r.kind === "edit" && r.path) parts.push(r.path);
+  }
+  return parts.join("\n");
+}
+
+/** Phase 4: true when an edit event touched `absPath` at or after `sinceTs` (distinguishes post-edit re-read from lost bet). */
+export function wasEditedSince(db: DbHandle, sessionId: string, absPath: string, sinceTs: number): boolean {
+  if (sessionId === "" || absPath === "") return false;
+  const row = db.raw
+    .prepare(
+      "SELECT 1 FROM events WHERE session_id = ? AND kind = 'edit' AND path = ? AND created_at >= ? LIMIT 1",
+    )
+    .get(sessionId, absPath, sinceTs);
+  return row !== undefined;
+}
