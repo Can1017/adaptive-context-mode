@@ -1,0 +1,98 @@
+{
+  "live": {
+    "native": {
+      "sessions": 40,
+      "completed": 40,
+      "solved": 40,
+      "requests": 103,
+      "prompt_total": 401907,
+      "cache_total": 230608,
+      "output_total": 4013,
+      "ctx_resume_calls": 0
+    },
+    "upstream": {
+      "sessions": 40,
+      "completed": 40,
+      "solved": 40,
+      "requests": 85,
+      "prompt_total": 453868,
+      "cache_total": 318357,
+      "output_total": 3337,
+      "ctx_resume_calls": 5
+    },
+    "adaptive": {
+      "sessions": 40,
+      "completed": 40,
+      "solved": 40,
+      "requests": 83,
+      "prompt_total": 350895,
+      "cache_total": 190446,
+      "output_total": 2822,
+      "ctx_resume_calls": 0
+    }
+  },
+  "verified": {
+    "native": {
+      "sessions": 16,
+      "completed": 16,
+      "solved": 15,
+      "requests": 128,
+      "prompt_total": 893929,
+      "cache_total": 626000,
+      "output_total": 12616,
+      "ctx_resume_calls": 0
+    },
+    "upstream": {
+      "sessions": 16,
+      "completed": 16,
+      "solved": 15,
+      "requests": 165,
+      "prompt_total": 1387477,
+      "cache_total": 1137973,
+      "output_total": 15373,
+      "ctx_resume_calls": 16
+    },
+    "adaptive": {
+      "sessions": 16,
+      "completed": 16,
+      "solved": 15,
+      "requests": 130,
+      "prompt_total": 936490,
+      "cache_total": 676448,
+      "output_total": 13164,
+      "ctx_resume_calls": 0
+    }
+  },
+  "featurebench": {
+    "native": {
+      "sessions": 10,
+      "completed": 7,
+      "solved": 3,
+      "requests": 220,
+      "prompt_total": 5874779,
+      "cache_total": 5570062,
+      "output_total": 42768,
+      "ctx_resume_calls": 0
+    },
+    "upstream": {
+      "sessions": 10,
+      "completed": 6,
+      "solved": 1,
+      "requests": 265,
+      "prompt_total": 6688464,
+      "cache_total": 6363375,
+      "output_total": 47529,
+      "ctx_resume_calls": 10
+    },
+    "adaptive": {
+      "sessions": 10,
+      "completed": 7,
+      "solved": 2,
+      "requests": 238,
+      "prompt_total": 6250847,
+      "cache_total": 5941309,
+      "output_total": 45460,
+      "ctx_resume_calls": 0
+    }
+  }
+}

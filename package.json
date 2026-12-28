@@ -1,0 +1,50 @@
+{
+  "name": "adaptive-context-mode",
+  "version": "2.2.24",
+  "type": "module",
+  "description": "Adaptive Context Mode • Modified Claude Code plugin based on Context Mode by Mert Koseoglu",
+  "author": "Mert Koseoglu",
+  "license": "Elastic-2.0",
+  "keywords": [
+    "claude-code",
+    "mcp",
+    "context-window",
+    "fts5",
+    "context-mode"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Can1017/adaptive-context-mode.git"
+  },
+  "homepage": "https://github.com/Can1017/adaptive-context-mode",
+  "bugs": {
+    "url": "https://github.com/Can1017/adaptive-context-mode/issues"
+  },
+  "scripts": {
+    "generate": "node build/build.mjs --generated-only",
+    "build": "npm run generate && npm run typecheck && npm run build:release",
+    "build:release": "node build/build.mjs --out release-out && node build/claude.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test \"tests/*.test.mjs\"",
+    "demo": "node examples/readback.mjs",
+    "results": "node examples/results.mjs"
+  },
+  "devDependencies": {
+    "@clack/prompts": "^1.0.1",
+    "@modelcontextprotocol/sdk": "^1.26.0",
+    "@modelcontextprotocol/server": "2.3.1",
+    "@types/node": "^22.19.11",
+    "esbuild": "0.24.0",
+    "htmlparser2": "^12.0.0",
+    "toml-eslint-parser": "1.0.3",
+    "typescript": "^5.7.0",
+    "zod": "^4.6.7"
+  },
+  "engines": {
+    "node": ">=24.15.0"
+  },
+  "private": true,
+  "contributors": [
+    "Can1017"
+  ]
+}

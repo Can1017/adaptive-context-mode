@@ -1,0 +1,67 @@
+{
+  "host": "Claude Code 2.1.358",
+  "tool_search": false,
+  "adaptive_profile": "minimal",
+  "middleware": false,
+  "upstream_commit": "3c6aebe41a73ab8ac1ff52a69508e4b8f3b93ccd",
+  "adaptive_src_tree": "0972b9d753b739b586990df7e5a5dec9d5ab9be7",
+  "scenario": "Local scripted endpoint. Full Python Read with a named target, simulated failing Bash output, then stop.",
+  "arms": {
+    "native": {
+      "status": "ok",
+      "t1_tools_B": 10205,
+      "t1_tool_count": 4,
+      "t2_read_receipt_B": 16659,
+      "t3_fail_receipt_B": 5198,
+      "hooks_fired": 4,
+      "tool_names": [],
+      "hint": false,
+      "target_visible": true,
+      "same_as_native_error": true,
+      "forwarded_t1_bytes": 17319
+    },
+    "upstream": {
+      "status": "ok",
+      "t1_tools_B": 17903,
+      "t1_tool_count": 13,
+      "t2_read_receipt_B": 288,
+      "t3_fail_receipt_B": 5198,
+      "hooks_fired": 4,
+      "tool_names": [
+        "ctx_batch",
+        "ctx_doctor",
+        "ctx_execute",
+        "ctx_index",
+        "ctx_purge",
+        "ctx_resume",
+        "ctx_search",
+        "ctx_stats",
+        "ctx_upgrade"
+      ],
+      "hint": true,
+      "target_visible": false,
+      "same_as_native_error": true,
+      "forwarded_t1_bytes": 26121
+    },
+    "adaptive": {
+      "status": "ok",
+      "t1_tools_B": 12838,
+      "t1_tool_count": 8,
+      "t2_read_receipt_B": 6111,
+      "t3_fail_receipt_B": 5198,
+      "hooks_fired": 4,
+      "tool_names": [
+        "ctx_execute",
+        "ctx_index",
+        "ctx_resume",
+        "ctx_search"
+      ],
+      "hint": false,
+      "target_visible": true,
+      "same_as_native_error": true,
+      "forwarded_t1_bytes": 20416,
+      "target_line": 452,
+      "checked_source_lines": 208
+    }
+  }
+}
