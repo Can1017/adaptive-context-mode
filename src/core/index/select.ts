@@ -39,6 +39,18 @@ export function selectChunksInMemory(chunks: Chunk[], intent: string, budget: nu
 
 function select(chunks: Chunk[], intent: string, budget: number, label: string | undefined, rankQuery?: string, opts: SelectOpts = {}): Selection {
   if (chunks.length === 0) return { text: "", more: null };
+  // If all chunks fit, the greedy pass keeps every chunk regardless of score.
+  // Count separators too. Unordered or tied ordinals keep the original ranking path.
+  let remaining = budget - (chunks.length - 1) * SEP_BYTES;
+  for (let i = 0; i < chunks.length; i++) {
+    if (i > 0 && !(chunks[i - 1].ord < chunks[i].ord)) {
+      remaining = -1;
+      break;
+    }
+    remaining -= chunks[i].bytes;
+    if (remaining < 0) break;
+  }
+  if (remaining >= 0) return { text: chunks.map((c) => c.text).join(SEP), more: null };
   // Step 2: one BM25 for both forms, the store's own (same tokenizer as the chunks table).
   const texts = chunks.map((c) => c.text);
   let scores = rankQuery === undefined ? rankTexts(texts, intent) : rankTexts(texts, rankQuery, "any");

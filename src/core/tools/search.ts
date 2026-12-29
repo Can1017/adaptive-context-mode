@@ -328,7 +328,7 @@ function relevance(db: DbHandle, given: CtxSearchInput, scope: SearchScope, ctx:
 
   const lines: string[] = nm.note === null ? [] : [nm.note];
   const more: Array<{ q: string; pos: number }> = []; // grouped by cursor when the reply is built
-  const shown = new Set<string>(); // "sourceId:ord" of every hit line already in the reply
+  const shown = new Map<string, string[]>(); // "sourceId:ord" -> snippets already shown in the reply
   let used = nm.note === null ? 0 : bytes(nm.note) + 1;
   let stopped = false;
   input.queries.forEach((q, qi) => {
@@ -346,7 +346,9 @@ function relevance(db: DbHandle, given: CtxSearchInput, scope: SearchScope, ctx:
     for (let i = 0; i < hits.length; i++) {
       const hit = hits[i];
       const key = hit.sourceId + ":" + hit.ord;
-      if (shown.has(key)) {
+      const prevSnippets = shown.get(key);
+      // A match is covered only by one contiguous excerpt. A set of lines loses order, nesting and ownership.
+      if (prevSnippets?.some((prev) => prev.includes(hit.snippet))) {
         const name = shownLabel(hit.label, hit.sourceId);
         again.set(name, [...(again.get(name) ?? []), hit.ord]);
         continue;
@@ -364,7 +366,8 @@ function relevance(db: DbHandle, given: CtxSearchInput, scope: SearchScope, ctx:
         break;
       }
       lines.push(line);
-      shown.add(key);
+      if (prevSnippets === undefined) shown.set(key, [hit.snippet]);
+      else prevSnippets.push(hit.snippet);
       used += bytes(line) + 1;
       spent.set(hit.sourceId, (spent.get(hit.sourceId) ?? 0) + bytes(line) + 1);
       mine.add(hit.sourceId);
@@ -408,7 +411,10 @@ function orderedRead(db: DbHandle, input: CtxSearchInput, scope: SearchScope, ct
   const name = isLongLabel(pick.label) ? shownLabel(pick.label, pick.id) : JSON.stringify(pick.label);
   const start = pageStart(buf, input.offset ?? 0);
   if (start >= total) return reply("No more text past offset " + start + " in source " + name + " (" + total + " B).", false);
-  const note = nm.note === null ? "" : " " + nm.note;
+  // H9 returns the same stored bytes on a miss and on an explicit ordered read. Distinguish
+  // the miss without echoing unbounded terms. pageEnd budgets this cue with the rest of the header.
+  const miss = input.queries.some((q) => q.trim() !== "") ? " (no match)" : "";
+  const note = (nm.note === null ? "" : " " + nm.note) + miss;
   const headOf = (end: number): string => "Source " + name + " in order, bytes " + start + "-" + end + " of " + total + ":" + note;
   const moreOf = (end: number): string => "More: " + callText([""], scope, nm.arg, "offset:" + end);
   const end = pageEnd(buf, start, OUTPUT_CAP, bytes(headOf(total)), bytes(moreOf(total)));
