@@ -28,5 +28,6 @@
   - `src/core/tools/search.ts`（复核建议补丁 `2c66ff38`）：多查询同块去重改为**连续原文子串覆盖**（保留顺序、缩进与行间归属关系），非空零命中顺序读回在表头追加固定 `(no match)` 提示（保留上游原有 50% `lost-bet` 反馈语义）。
   - `src/core/index/select.ts`（`complete-selection` 补丁）：片段按原序且总字节（含分隔符）不超预算时直接拼接，跳过临时 FTS5 排序，持久索引照旧写入。
   - `src/core/tools/execute.ts` 已包含 `SCRIPT_NAME_BY_LANG = { python: "_ctx_exec_script" }`，避免临时脚本 `code.py` 遮蔽 Python 标准库 `code`。
+- 开发仓 `feat/core-plugin` 已同步至 `1612bbaf`，与本仓当前源码树一致：`git rev-parse HEAD:src` = `b11eaa4799a5302050ec551885ea9302fac326a7`。
 
 源码中的其他宿主适配器来自上游。本仓库只对 Claude Code 的本地加载方式给出验证说明。请不要把上游的下载量、多宿主支持或性能数据视作本项目的成果。

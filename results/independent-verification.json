@@ -1,0 +1,95 @@
+{
+  "note": "Anonymized aggregate summaries from independent verification runs (zero raw prompts, credentials, or host paths). Cost values are price-card estimates without per-request portal reconciliation.",
+  "upstream_base_commit": "3c6aebe41a73ab8ac1ff52a69508e4b8f3b93ccd",
+  "plugin_candidate_note": "Model runs below evaluated empty-session ctx_resume hint suppression with the original 9 upstream tools and descriptions (tool-search disabled, Claude Code 2.1.358). Offline bug-audit numbers evaluate the audited patches merged into this repository.",
+  "terra_live_20x2": {
+    "model": "gpt-6.1-terra",
+    "tasks": 20,
+    "repeats": 2,
+    "sessions_per_arm": 40,
+    "arms": {
+      "native": {
+        "solved": 40,
+        "requests": 104,
+        "prompt_total": 403751,
+        "repeat1_requests": 53,
+        "repeat1_input": 209049,
+        "repeat2_requests": 51,
+        "repeat2_input": 194702
+      },
+      "upstream": {
+        "solved": 40,
+        "requests": 92,
+        "prompt_total": 487929,
+        "repeat1_requests": 48,
+        "repeat1_input": 254932,
+        "repeat2_requests": 44,
+        "repeat2_input": 232997,
+        "card_cny_est": 0.09505,
+        "ctx_resume_calls": 12
+      },
+      "resume_only": {
+        "solved": 40,
+        "requests": 81,
+        "prompt_total": 424952,
+        "repeat1_requests": 40,
+        "repeat1_input": 209815,
+        "repeat2_requests": 41,
+        "repeat2_input": 215137,
+        "card_cny_est": 0.09057,
+        "ctx_resume_calls": 0,
+        "tasks_lower_input_vs_upstream": 19
+      }
+    }
+  },
+  "terra_verified_18x2": {
+    "model": "gpt-6.1-terra",
+    "tasks": 18,
+    "repos": ["django/django", "sympy/sympy", "sphinx-doc/sphinx"],
+    "repeats": 2,
+    "repeat1": {
+      "native": { "solved": 15, "requests": 217, "prompt_total": 2086385, "card_cny_est": 0.29961 },
+      "upstream": { "solved": 16, "requests": 223, "prompt_total": 2276558, "card_cny_est": 0.28090 },
+      "resume_only": { "solved": 14, "requests": 201, "prompt_total": 2108980, "card_cny_est": 0.25699 }
+    },
+    "repeat2": {
+      "native": { "solved": 15, "requests": 161, "prompt_total": 1401912, "card_cny_est": 0.26070 },
+      "upstream": { "solved": 15, "requests": 213, "prompt_total": 2093650, "card_cny_est": 0.27024 },
+      "resume_only": { "solved": 16, "requests": 213, "prompt_total": 2115440, "card_cny_est": 0.25544 }
+    },
+    "cold_first_request_reprice_vs_native_pct": 4.48,
+    "all_uncached_reprice_vs_native_pct": 20.48
+  },
+  "sol_verified_17_paired": {
+    "model": "gpt-6.2-sol",
+    "paired_tasks": 17,
+    "stopped_unpaired_task": "sphinx-doc__sphinx-8548 (upstream hit 80-request cap, patch passed)",
+    "arms": {
+      "native": { "solved": 14, "requests": 308, "prompt_total": 6299495, "card_cny_est": 1.432956 },
+      "upstream": { "solved": 14, "requests": 361, "prompt_total": 6795703, "card_cny_est": 1.331082, "ctx_resume_calls": 9 },
+      "resume_only": { "solved": 14, "requests": 395, "prompt_total": 8022757, "card_cny_est": 1.579386, "ctx_resume_calls": 0 }
+    }
+  },
+  "offline_bug_audit": {
+    "python_code_shadowing_5_pytest_envs": { "before_double_exec": "5/5", "after_double_exec": "0/5" },
+    "multiquery_test_output_24_perms": { "before": "12/24", "after": "24/24", "before_mean_B": 1944.7, "after_mean_B": 2734.0 },
+    "multiquery_338_public_pairs": {
+      "before_dual_hits": 313,
+      "after_dual_hits": 317,
+      "total_pairs": 338,
+      "regressions": 0,
+      "before_bytes": 1387372,
+      "after_bytes": 1412831,
+      "bytes_delta_pct": 1.84,
+      "single_query_recall_at_5": 0.960,
+      "single_query_mrr_at_10": 0.823
+    },
+    "ordered_selection_fast_path": {
+      "dev_and_repeat1_applicable": "66/166",
+      "dev_and_repeat1_temp_fts_tables": "128->0",
+      "repeat2_applicable": "18/37",
+      "repeat2_temp_fts_tables": "33->0"
+    },
+    "reviewed_patch_full_regression": { "passed": 3512, "failed": 0, "skipped": 48 }
+  }
+}
