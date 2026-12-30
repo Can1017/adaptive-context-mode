@@ -4,13 +4,26 @@
 
 > **Modified by Can1017.** 本项目基于 Mert Koseoglu 的 [Context Mode 2.2.24](https://github.com/mksglu/context-mode/tree/3c6aebe41a73ab8ac1ff52a69508e4b8f3b93ccd) 修改，沿用 [Elastic License 2.0](LICENSE)。这是独立维护的衍生版本。详见[修改说明](docs/CHANGES.md)与[上游引用说明](docs/UPSTREAM-CREDITS.md)。
 
-[查看本项目的 19 个源码文件改动](https://github.com/Can1017/adaptive-context-mode/commit/3492f06b812242ebe0d74b67d131d379fb7d5286) · [跟读一次 Read](docs/ARCHITECTURE.md) · [试跑示例](examples/readback.mjs)
+[查看首批 19 个源码文件改动](https://github.com/Can1017/adaptive-context-mode/commit/3492f06b812242ebe0d74b67d131d379fb7d5286) · [跟读一次 Read](docs/ARCHITECTURE.md) · [试跑示例](examples/readback.mjs)
+
+**[逐题数据与离线复算](results/README.md)** · [缓存感知遮蔽实验](experimental/README.md) · [评测协议和局限](docs/EVALUATION.md)
+
+无需密钥即可运行 `python3 -B examples/verify_results.py`。可复算 20 题双轮用量、不同模型的 Verified 子集结果、历史遮蔽模拟成本与多查询命中率。缓存感知遮蔽属于独立的请求级实验，默认插件不改写对话历史。
+
+| 复核目标 | 直接入口 |
+|---|---|
+| 插件如何降低固定开销 | [20 题两遍逐会话结果](results/live.csv) · 保留 9 个工具，仅抑制空历史恢复提示，较上游输入 −12.9%、请求 −12.0% |
+| 前缀缓存失效何时抵消压缩收益 | [离线回放器](experimental/replay.py) · [1,417 笔单因素复核与 238 笔组合实验](results/README.md#请求级中间件的离线模拟) |
+| 多模型评测如何判分 | [四模型分批记录](results/verified.csv) · [Docker 判分与网关对账摘要](results/judging.csv) · [各批次适用范围](results/README.md#插件评测) |
+| 源码补读与执行可靠性 | [Read 演示](examples/readback.mjs) · [Python 副作用计数及跨工具补读](tests/phase4-adaptive.test.mjs) · [多查询证据](results/query-pairs.csv) |
 
 ## 为什么做这个改动
 
 在同一份脚本驱动的 Bash 调用里，原插件将工具回执从 6,271 B 缩到 449 B，前后两次模型请求的正文合计却从 69,295 B 增至 80,624 B。工具定义、启动提示和后续补读都可能抵消节省。字节数与模型计费 Token 各自单独统计。
 
-上游已提供 MCP 本地执行、SQLite FTS5 索引、检索和会话恢复。本项目保留这些能力，围绕三个问题改造了 Claude Code 路径。
+评测时使用 Python 驱动 Claude Code，经网关记录请求用量，使用 Docker 独立判分，并用 MLflow 追踪实验。公开仓库提供插件、实验中间件及脱敏数据，完整付费评测环境未随仓库分发。
+
+上游已提供 MCP 本地执行、SQLite FTS5 索引、检索和会话恢复。本项目保留这些能力，围绕以下问题改造了 Claude Code 路径。
 
 | 问题 | 改动 | 如何检查 |
 |---|---|---|
@@ -29,7 +42,7 @@
 
 ## 三分钟试用
 
-需要 Node.js 24.15+、npm 和 Git。以下命令在仓库根目录执行。安装依赖需要 npm 包源。演示使用合成文件和构建后的 Hook，无需 API Key、模型服务或全局安装。
+需要 Node.js 24.15+、npm 和 Git。完整测试还需要可执行的 Python 3，建议使用 3.10+。以下命令在仓库根目录执行。安装依赖需要 npm 包源。演示使用合成文件和构建后的 Hook，无需 API Key、模型服务或全局安装。
 
 ```sh
 npm ci
@@ -66,7 +79,7 @@ ACM_TOOL_PROFILE=minimal claude --plugin-dir "$PWD/dist/claude-code"
 
 - **Context Mode 官方 `live` 20 题 × 2 遍反序（Terra，仅启用空会话恢复抑制，9 工具）**：三组均 **40/40** 全过；相较上游请求减少 **12.0%**（92 → 81）、累计输入 Token 减少 **12.9%**（487,929 → 424,952，**19/20** 题更低）。此前历史开发版 `b42ca5c0`（`minimal` + 智能恢复）相对原生累计输入减少 **12.7%**（大输出测试统计类 **−37.6%**、JSON 查询类 **−26.5%**）。
 - **上游公开检索材料（离线工具层复核）**：多查询同块漏召回在上游 `test-output.txt` 24 种查询排列中目标证据可见次数从 **12/24 升至 24/24**；在上游 10 份公开文档的 **338 组双查询配对**中双命中从 **313/338 升至 317/338**（0 退化，总回执 +1.84%），单查询 Recall@5（0.960）/ MRR@10（0.823）保持不变。
-- **Python 沙箱执行可靠性（离线工具层复核）**：修复 `code.py` 遮蔽标准库问题后，5 种触发路径与 5 个已配置 `pytest` 虚拟环境（覆盖 4 种 Python/pytest 版本组合）的双重执行由 **5/5 降至 0/5**，且完整回归测试 **3,512 通过、0 失败、48 跳过**。
+- **Python 沙箱执行可靠性（离线工具层复核）**：修复 `code.py` 遮蔽标准库问题后，5 种触发路径与 5 个已配置 `pytest` 虚拟环境（覆盖 4 种 Python/pytest 版本组合）的双重执行由 **5/5 降至 0/5**，[公开版单测](tests/phase4-adaptive.test.mjs)检查标准库导入和副作用计数。历史上游完整测试结果见[评测说明](docs/EVALUATION.md)。
 
 ### 开发集与独立留出集（诚实记录）
 
@@ -74,6 +87,6 @@ ACM_TOOL_PROFILE=minimal claude --plugin-dir "$PWD/dist/claude-code"
 |---|---|---:|---|
 | 历史开发集 `pytest 16 题`（`b42ca5c0`，Terra） | 15 / 15 / 15 | −32.5% | 相对原生仍 +4.8%，仅作历史开发参考 |
 | 独立留出集 Verified 18 题 × 2 遍（Terra，仅空会话恢复抑制） | 第一遍 15 / 16 / 14；第二遍 15 / 15 / 16 | 第一遍 −7.36%，第二遍 +1.04% | 两遍方向不一致，未达预设 −10% 线 |
-| 独立留出集 Verified 17 题（Sol，仅空会话恢复抑制） | 14 / 14 / 14 | +18.0%（680 万 → 802 万） | 未体现稳定效率优势，已停止扩测 |
+| 独立留出集 Verified 17 题（Sol，仅空会话恢复抑制） | 14 / 14 / 14 | +18.1%（680 万 → 802 万） | 未体现稳定效率优势，已停止扩测 |
 
 开放式多轮代码修复里，模型自身的探索路径方差和长轨迹“做对不收手”远大于首轮启动开销。累计输入下降不保证费用下降（冷启动重计揭示首轮缓存预热偏差）。详见[结果、反例与统计口径](docs/EVALUATION.md)和[一次工具调用的源码路线](docs/ARCHITECTURE.md)。测试日志提取和请求级历史遮蔽作为[可选研究路径](experimental/README.md)保留，默认关闭。

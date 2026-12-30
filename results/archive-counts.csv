@@ -1,0 +1,10 @@
+suite,arm,sessions,requests
+live,native,40,103
+live,upstream,40,85
+live,adaptive,40,83
+verified,native,16,128
+verified,upstream,16,165
+verified,adaptive,16,130
+featurebench,native,10,220
+featurebench,upstream,10,265
+featurebench,adaptive,10,238

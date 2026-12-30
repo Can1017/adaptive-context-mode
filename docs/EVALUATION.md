@@ -1,5 +1,7 @@
 # 如何读这些结果
 
+[逐题记录、回放成本与复算命令](../results/README.md) · [请求级中间件](../experimental/README.md)
+
 ## 当前源码的离线检查
 
 [记录摘要](../results/claude-code-mock.json)来自 Claude Code 2.1.358 的三次独立临时会话。关闭 ToolSearch，本地脚本端点按相同顺序要求整读 Python 文件、执行一条产生模拟失败日志的 Bash 命令、结束。明确给出目标函数名。Adaptive 使用 `minimal`、`smart`、`adaptive`，未启用请求中间件。
@@ -91,6 +93,6 @@ Django、SymPy、Sphinx 各 6 题（短/中/长各 1/3/2 道），每遍独立�
 | 有序全量片段跳过临时 FTS5 排序 | 开发/首轮回执 66/166 适用（临时 FTS 表 128 → 0，中位省 0.106 ms）；第二遍 18/37 适用（33 → 0，中位省 0.300 ms） | 是 |
 | 取消非空零命中 `lost-bet` 反馈（启发式猜意图） | 仅在“下次只需短回执”场景省字节；当下次确实需要新版全文时反而增加 +3 次检索 | 否（保留为反例分析） |
 
-在干净副本上运行 `CI=1 node --test --test-concurrency=2 "tests/**/*.test.mjs"`：**3,512 通过、0 失败、48 跳过**，`tsc --noEmit` 通过。
+以下为固定上游完整测试树加修订补丁后的历史记录。公开精简仓库未分发完整上游测试树，当前 `npm test` 运行 36 项公开测试。在当时的干净副本上运行 `CI=1 node --test --test-concurrency=2 "tests/**/*.test.mjs"`：**3,512 通过、0 失败、48 跳过**，`tsc --noEmit` 通过。
 
 [源码演示](../examples/readback.mjs) · [公开测试](../tests/public-plugin.test.mjs) · [检索与选择回归测试](../tests/search-and-select.test.mjs) · [实验范围](../experimental/README.md)
